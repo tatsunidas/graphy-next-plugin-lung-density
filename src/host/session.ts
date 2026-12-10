@@ -383,27 +383,34 @@ export class Session {
     const v = this.s.volume!;
     if (!r.levels.length) throw new Refusal("no-levels");
     const [nx, ny] = v.dims;
-    const width = nx * r.levels.length;
-    const text = Math.round(width / 40);
+    // 1 断面の幅を 512 px 以上にして、文字が読める大きさにする
+    const scale = Math.max(1, Math.ceil(512 / nx));
+    const w = nx * scale;
+    const h = Math.round(ny * scale * (v.spacing[1] / v.spacing[0]));
+    const text = 20;
     const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = ny + text * 5;
+    canvas.width = Math.max(w * r.levels.length, 900);
+    canvas.height = h + text * 5;
     const ctx = canvas.getContext("2d")!;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     r.levels.forEach((row, i) => {
-      const image = ctx.createImageData(nx, ny);
+      const slice = document.createElement("canvas");
+      slice.width = nx;
+      slice.height = ny;
+      const image = slice.getContext("2d")!.createImageData(nx, ny);
       image.data.set(renderSlice(v.data, this.s.labels!, v, this.s.levels[row.level]!, this.s.threshold));
-      ctx.putImageData(image, i * nx, 0);
+      slice.getContext("2d")!.putImageData(image, 0, 0);
+      ctx.drawImage(slice, i * w, 0, w, h);
       ctx.fillStyle = "#fff";
       ctx.font = `${text}px sans-serif`;
       const name = { upper: "上肺野", middle: "中肺野", lower: "下肺野" }[row.level];
-      ctx.fillText(`${name}（${row.sliceNumber} 枚目）`, i * nx + text, ny + text * 1.4);
-      ctx.fillText(`低吸収域 ${row.total.laaPercent?.toFixed(1) ?? "—"} %`, i * nx + text, ny + text * 2.7);
-      ctx.fillText("R", i * nx + text / 2, ny / 2);
+      ctx.fillText(`${name}（${row.sliceNumber} 枚目）`, i * w + text, h + text * 1.4);
+      ctx.fillText(`低吸収域 ${row.total.laaPercent?.toFixed(1) ?? "—"} %`, i * w + text, h + text * 2.7);
+      ctx.fillText("R", i * w + text / 2, h / 2);
     });
     const all = r.density.regions[0]!;
-    ctx.fillText(`全肺 低吸収域 ${all.laaPercent.toFixed(1)} %（${this.s.threshold.operator} ${this.s.threshold.hu} HU）　研究用。診断には使いません。`, text, ny + text * 4.4);
+    ctx.fillText(`全肺 低吸収域 ${all.laaPercent.toFixed(1)} %（${this.s.threshold.operator} ${this.s.threshold.hu} HU）　研究用。診断には使いません。`, text, h + text * 4.4);
     return canvas;
   }
 

@@ -9,6 +9,7 @@ import { phantom, type PhantomOptions } from "./phantom";
 HTMLCanvasElement.prototype.getContext = (() => ({
   fillRect: () => {},
   fillText: () => {},
+  drawImage: () => {},
   putImageData: () => {},
   createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
 })) as never;

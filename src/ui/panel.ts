@@ -221,7 +221,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
 
   function histogram(): Node {
     const d = s.density!;
-    const canvas = el("canvas", { testid: "ld-histogram", width: 520, height: 140, style: `background:${COLORS.panel}` });
+    const canvas = el("canvas", { testid: "ld-histogram", width: 540, height: 140, style: `background:${COLORS.panel};align-self:flex-start;flex:none` });
     const ctx = canvas.getContext("2d");
     if (ctx) {
       const lo = -1050;
