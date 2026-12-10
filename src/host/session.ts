@@ -1,0 +1,444 @@
+/** 1 シリーズぶんの解析の状態と、本体の API を使う操作。画面と AI ツールが共有する。 */
+import type { PluginVolume, SaveFileResult, SegmentationResult, SrResult, Viewer2DPluginHost, ViewerSegment, ViewerTarget } from "../../graphy-plugin";
+import { buildProbeScript, buildRunScript, installCommand, missingPackages, parseNpyU8, TOTALSEG_VERSION, toVolumeOrder } from "../compute/lobes";
+import { type Conditions, EMPTY_CONDITIONS, parseConditions, warnings } from "../core/conditions";
+import { isAxial, pixelAreaMm2, sliceSpacingMm } from "../core/grid";
+import { DEFAULT_THRESHOLD, sliceStats, type Threshold } from "../core/indices";
+import { isLung, L, LABEL_COLORS, LABEL_NAMES } from "../core/labels";
+import { renderSlice } from "../core/render";
+import { type LevelRow, type Method, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
+import { carinaSlice, type TracheaAir } from "../core/tracheaAir";
+import type { Scores } from "../core/visualScore";
+import type { DensityResult } from "../core/indices";
+import { Cancelled, runTask, type Running } from "./worker";
+
+declare const __PLUGIN_VERSION__: string | undefined;
+export const PLUGIN_VERSION = typeof __PLUGIN_VERSION__ === "string" ? __PLUGIN_VERSION__ : "dev";
+
+export type Progress = (fraction: number, message: string) => void;
+
+/** 理由つきの失敗。`code` は画面の文言を引く鍵。 */
+export class Refusal extends Error {
+  constructor(readonly code: string, detail = "") {
+    super(detail || code);
+  }
+}
+
+export interface EnvProblem {
+  python: string;
+  packages: string[];
+  command: string;
+  problem: string | null;
+}
+
+export type LevelName = LevelRow["level"];
+
+/** マスクの名前から役を推定する（このプラグインの名前と、TotalSegmentator の名前）。分からなければ 0。 */
+export function guessRole(name: string): number {
+  const s = name.toLowerCase().replace(/[_-]+/g, " ");
+  if (/airway wall|low attenuation/.test(s)) return 0;
+  if (/trachea|気管$/.test(s) && !/bronch/.test(s)) return L.TRACHEA;
+  if (/bronch|airway/.test(s)) return L.AIRWAY;
+  const right = /right|右/.test(s);
+  const left = /left|左/.test(s);
+  if (right === left) return 0;
+  if (/lobe|葉/.test(s)) {
+    if (/upper|上/.test(s)) return right ? L.RUL : L.LUL;
+    if (/lower|下/.test(s)) return right ? L.RLL : L.LLL;
+    if (/middle|中/.test(s)) return right ? L.RML : 0;
+    return 0;
+  }
+  if (/lung|肺/.test(s)) return right ? L.RIGHT : L.LEFT;
+  return 0;
+}
+
+/** シリーズごとの結果。画面と AI ツールが同じものを見る（host は呼び出し元ごとに違うので持たない）。 */
+export class SeriesState {
+  volume: PluginVolume | null = null;
+  labels: Uint8Array | null = null;
+  method: Method = "classic";
+  methodDetail = "";
+  flags: string[] = [];
+  confirmed = false;
+  threshold: Threshold = { ...DEFAULT_THRESHOLD };
+  density: DensityResult | null = null;
+  tracheaAir: TracheaAir | null = null;
+  conditions: Conditions = { ...EMPTY_CONDITIONS };
+  conditionsRead = false;
+  levels: Partial<Record<LevelName, number>> = {};
+  scores: Scores = {};
+  /** 計算中。ボリュームの配列は Worker へ渡しているので、この間は読めない。 */
+  busy = false;
+  running: Running | null = null;
+  abort: AbortController | null = null;
+  envOk = false;
+  shown: string[] = [];
+}
+
+export class Session {
+  constructor(readonly host: Viewer2DPluginHost, readonly target: ViewerTarget, readonly s: SeriesState = new SeriesState()) {}
+
+  private ref() {
+    return { studyUid: this.target.studyUid, seriesUid: this.target.seriesUid };
+  }
+
+  async loadConditions(): Promise<void> {
+    const t = this.target;
+    if (!t.sopInstanceUid) return;
+    const url = `${t.apiBase}/api/studies/${encodeURIComponent(t.studyUid)}/series/${encodeURIComponent(t.seriesUid)}/instances/${encodeURIComponent(t.sopInstanceUid)}/tags`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Refusal("tags-unavailable", `HTTP ${res.status}`);
+    this.s.conditions = parseConditions(await res.json());
+    this.s.conditionsRead = true;
+  }
+
+  async ensureVolume(onProgress: Progress): Promise<PluginVolume> {
+    if (this.s.busy) throw new Refusal("busy");
+    if (this.s.volume && this.s.volume.data.length) return this.s.volume;
+    if (String(this.target.modality).toUpperCase() !== "CT") throw new Refusal("not-ct");
+    const v = await this.host.loadVolume(this.ref(), (a, b) => onProgress(b ? a / b : 0, "load"));
+    if (!v) throw new Refusal("no-volume");
+    if (v.unit !== "HU") throw new Refusal("not-hu", v.unit);
+    if (!v.indexToWorld.every(Number.isFinite)) throw new Refusal("no-geometry");
+    if (!isAxial(v)) throw new Refusal("not-axial");
+    this.s.volume = v;
+    return v;
+  }
+
+  cancel(): void {
+    this.s.running?.cancel();
+    this.s.abort?.abort();
+  }
+
+  private async work(task: Parameters<typeof runTask>[0], onProgress: Progress) {
+    if (this.s.busy) throw new Refusal("busy");
+    this.s.busy = true;
+    const running = runTask(task, onProgress);
+    this.s.running = running;
+    try {
+      const r = await running.result;
+      if (this.s.volume) this.s.volume.data = r.data;
+      if (r.type === "density") this.s.labels = r.labels;
+      return r;
+    } catch (e) {
+      this.s.volume = null; // 渡した配列は戻らないので読み直す
+      if (task.type === "density") this.s.labels = null;
+      if (e instanceof Cancelled) throw new Refusal("cancelled");
+      throw e;
+    } finally {
+      this.s.busy = false;
+      this.s.running = null;
+    }
+  }
+
+  private setLabels(labels: Uint8Array, method: Method, detail: string, flags: string[]): void {
+    this.s.labels = labels;
+    this.s.method = method;
+    this.s.methodDetail = detail;
+    this.s.flags = flags;
+    this.s.confirmed = false;
+    this.s.density = null;
+    this.s.levels = {};
+  }
+
+  async segmentClassic(onProgress: Progress): Promise<void> {
+    const v = await this.ensureVolume(onProgress);
+    const r = await this.work({ type: "classic", data: v.data, grid: { dims: v.dims, indexToWorld: v.indexToWorld } }, onProgress);
+    if (r.type !== "classic") throw new Error("unexpected");
+    if (!r.ok) throw new Refusal(r.reason);
+    this.setLabels(r.labels, "classic", `threshold ${r.thresholdHu.toFixed(0)} HU, connected components`, r.flags);
+  }
+
+  /** 肺葉と気道（外部の計算機）。環境が足りなければ、導入の案内を返す（画像は送らない）。 */
+  async segmentLobes(airways: boolean, onProgress: Progress): Promise<EnvProblem | null> {
+    if (String(this.target.modality).toUpperCase() !== "CT") throw new Refusal("not-ct");
+    this.s.abort = new AbortController();
+    const jobOpts = { onProgress: (p: number, m?: string) => onProgress(p, m ?? ""), signal: this.s.abort.signal };
+    const run = async (script: string, withImage: boolean, timeoutSec: number) => {
+      const r = await this.host.compute.runJob({ inputs: withImage ? [{ ...this.ref(), format: "npz" }] : [], script, timeoutSec }, jobOpts);
+      if (!r.ok) throw new Refusal(r.cancelled ? "cancelled" : "compute-refused", r.error);
+      return r;
+    };
+    if (!this.s.envOk) {
+      const probe = await run(buildProbeScript(), false, 300);
+      if (probe.status !== "ok") throw new Refusal("compute-failed", `${probe.errorName}: ${probe.errorValue}`);
+      const raw = await probe.readFile("env.json");
+      if (!raw) throw new Refusal("compute-failed", "env.json");
+      const env = JSON.parse(new TextDecoder().decode(raw)) as { python: string; missing: string[]; problem: string | null };
+      if (env.missing.length || env.problem) {
+        return { python: env.python, packages: env.missing, command: env.missing.length ? installCommand(env.python, env.missing) : "", problem: env.problem };
+      }
+      this.s.envOk = true;
+    }
+    const r = await run(buildRunScript({ airways }), true, 6 * 3600);
+    if (r.status !== "ok") {
+      const missing = missingPackages(r.errorValue ?? "");
+      if (missing) return { python: missing.python, packages: missing.names, command: installCommand(missing.python, missing.names), problem: null };
+      throw new Refusal("compute-failed", `${r.errorName}: ${r.errorValue}`);
+    }
+    const [json, npy] = await Promise.all([r.readFile("labels.json"), r.readFile("labels.npy")]);
+    if (!json || !npy) throw new Refusal("compute-failed", "no outputs");
+    const summary = JSON.parse(new TextDecoder().decode(json));
+    const parsed = parseNpyU8(npy);
+    const v = await this.ensureVolume(onProgress);
+    const labels = toVolumeOrder(parsed.data, parsed.shape, summary.geometry, v);
+    if (!labels.some(isLung)) throw new Refusal("no-lung");
+    this.setLabels(
+      labels,
+      "lobes-ai",
+      `TotalSegmentator ${summary.version ?? TOTALSEG_VERSION} (total${summary.airways ? " + lung_vessels airways" : "; trachea only"}), ${summary.gpu ?? summary.device}`,
+      summary.airways ? [] : ["bronchi-not-excluded"],
+    );
+    return null;
+  }
+
+  maskSegments(): ViewerSegment[] {
+    return this.host.listSegments(this.target.tileId);
+  }
+
+  /** タイルのスライス番号と、ボリュームの k の対応（患者座標で合わせる）。 */
+  private async sliceToK(stackIndex: number, v: PluginVolume): Promise<number> {
+    const p = await this.host.getPixelData(this.target.tileId, { sliceIndex: stackIndex });
+    if (!p?.ipp || p.cols !== v.dims[0] || p.rows !== v.dims[1]) throw new Refusal("mask-grid-mismatch");
+    const w = v.worldToIndex;
+    const [i, j, k] = [0, 1, 2].map((r) => w[r * 4]! * p.ipp![0] + w[r * 4 + 1]! * p.ipp![1] + w[r * 4 + 2]! * p.ipp![2] + w[r * 4 + 3]!) as [number, number, number];
+    const kk = Math.round(k);
+    if (Math.abs(i) > 0.5 || Math.abs(j) > 0.5 || Math.abs(k - kk) * sliceSpacingMm(v) > 0.5 || kk < 0 || kk >= v.dims[2]) {
+      throw new Refusal("mask-grid-mismatch");
+    }
+    return kk;
+  }
+
+  async currentSlice(): Promise<{ k: number; stackIndex: number }> {
+    const v = await this.ensureVolume(() => {});
+    const stackIndex = this.host.getTargets().find((t) => t.tileId === this.target.tileId)?.sliceIndex;
+    if (stackIndex === undefined) throw new Refusal("tile-closed");
+    return { k: await this.sliceToK(stackIndex, v), stackIndex };
+  }
+
+  /** ボリュームの k を、タイルのスライス番号（0 始まり）にする。 */
+  async stackIndexOf(k: number): Promise<number> {
+    const v = await this.ensureVolume(() => {});
+    if (v.dims[2] < 2) return 0;
+    const k0 = await this.sliceToK(0, v);
+    const k1 = await this.sliceToK(1, v);
+    return (k - k0) * (k1 - k0);
+  }
+
+  /** ROI マネージャのマスクを肺のラベルにする。roles は「segmentationId:segmentIndex」→ ラベル番号。 */
+  async importMasks(roles: Map<string, number>, onProgress: Progress): Promise<void> {
+    const v = await this.ensureVolume(onProgress);
+    const [nx, ny, nz] = v.dims;
+    const labels = new Uint8Array(nx * ny * nz);
+    const chosen = this.maskSegments().filter((s) => roles.get(`${s.segmentationId}:${s.segmentIndex}`));
+    const roleOf = (s: ViewerSegment) => roles.get(`${s.segmentationId}:${s.segmentIndex}`)!;
+    // 気道はあとから上書きする
+    chosen.sort((a, b) => Number(!isLung(roleOf(a))) - Number(!isLung(roleOf(b))));
+    const kOf = new Map<number, number>();
+    const names: string[] = [];
+    let done = 0;
+    for (const s of chosen) {
+      const mask = await this.host.loadSegmentMask(this.target.tileId, s.segmentationId, s.segmentIndex);
+      onProgress(++done / chosen.length, "mask");
+      if (!mask) continue;
+      if (mask.cols !== nx || mask.rows !== ny) throw new Refusal("mask-grid-mismatch");
+      names.push(s.segmentLabel ?? s.label ?? `segment ${s.segmentIndex}`);
+      for (const slice of mask.slices) {
+        let k = kOf.get(slice.sliceIndex);
+        if (k === undefined) kOf.set(slice.sliceIndex, (k = await this.sliceToK(slice.sliceIndex, v)));
+        const off = k * nx * ny;
+        for (let p = 0; p < nx * ny; p++) if (slice.data[p]) labels[off + p] = roleOf(s);
+      }
+    }
+    if (!labels.some(isLung)) throw new Refusal("no-lung");
+    this.setLabels(labels, "imported", `masks: ${names.join(", ")}`, []);
+  }
+
+  private async runDensity(threshold: Threshold, onProgress: Progress) {
+    if (!this.s.labels) throw new Refusal("not-segmented");
+    const v = await this.ensureVolume(onProgress);
+    const r = await this.work({ type: "density", data: v.data, labels: this.s.labels, grid: { dims: v.dims, indexToWorld: v.indexToWorld }, threshold }, onProgress);
+    if (r.type !== "density") throw new Error("unexpected");
+    return r;
+  }
+
+  /** 計算するだけで、画面が持っている結果は変えない（別のしきい値を試す AI ツール用）。 */
+  async preview(threshold: Threshold, onProgress: Progress): Promise<DensityResult> {
+    return (await this.runDensity(threshold, onProgress)).density;
+  }
+
+  async measure(threshold: Threshold, onProgress: Progress): Promise<DensityResult> {
+    const r = await this.runDensity(threshold, onProgress);
+    this.s.threshold = { ...threshold };
+    this.s.density = r.density;
+    this.s.tracheaAir = r.tracheaAir;
+    if (this.s.levels.middle === undefined) {
+      const k = carinaSlice(this.s.labels!, this.s.volume!);
+      if (k !== null) this.s.levels.middle = k;
+    }
+    return r.density;
+  }
+
+  async levelRows(): Promise<LevelRow[]> {
+    const v = this.s.volume;
+    if (!v || !this.s.labels) return [];
+    const rows: LevelRow[] = [];
+    for (const level of ["upper", "middle", "lower"] as const) {
+      const k = this.s.levels[level];
+      if (k === undefined) continue;
+      rows.push({ level, sliceNumber: (await this.stackIndexOf(k)) + 1, ...sliceStats(v.data, this.s.labels, v, k, this.s.threshold, pixelAreaMm2(v)) });
+    }
+    return rows;
+  }
+
+  async report(): Promise<Report> {
+    if (!this.s.density || !this.s.volume) throw new Refusal("not-measured");
+    return {
+      density: this.s.density,
+      provenance: {
+        pluginVersion: PLUGIN_VERSION,
+        method: this.s.method,
+        methodDetail: this.s.methodDetail,
+        visuallyConfirmed: this.s.confirmed,
+        voxelMm: this.s.volume.spacing,
+      },
+      conditions: this.s.conditions,
+      warnings: this.s.conditionsRead ? warnings(this.s.conditions) : [],
+      tracheaAir: this.s.tracheaAir,
+      levels: await this.levelRows(),
+      scores: this.s.scores,
+    };
+  }
+
+  private lowAttenuationMask(): Uint8Array {
+    const v = this.s.volume!;
+    const labels = this.s.labels!;
+    const out = new Uint8Array(labels.length);
+    const { hu, operator } = this.s.threshold;
+    for (let p = 0; p < labels.length; p++) {
+      const x = v.data[p]!;
+      if (isLung(labels[p]!) && (x < hu || (operator === "<=" && x === hu))) out[p] = 1;
+    }
+    return out;
+  }
+
+  private present(): number[] {
+    const seen = new Uint8Array(256);
+    for (const v of this.s.labels!) seen[v] = 1;
+    return Array.from({ length: 255 }, (_, i) => i + 1).filter((i) => seen[i]);
+  }
+
+  /** 肺（肺葉・気道）と低吸収域を、ビューアの Mask として出す（保存はしない）。 */
+  async showMasks(): Promise<void> {
+    const v = this.s.volume;
+    if (!v || !this.s.labels) throw new Refusal("not-segmented");
+    for (const id of this.s.shown) this.host.removeLabelVolume(id);
+    this.s.shown = [];
+    const grid = { dims: v.dims, ipp: v.ipp, sliceStep: v.sliceStep };
+    const show = async (data: Uint8Array, table: { value: number; label: string; color: [number, number, number] }[], label: string) => {
+      const r = await this.host.showLabelVolume(this.target.tileId, { grid, data, table, label });
+      if (!r.ok) throw new Refusal("show-failed", r.error);
+      this.s.shown.push(r.segmentationId);
+    };
+    await show(this.s.labels, this.present().map((value) => ({ value, label: LABEL_NAMES[value]!, color: LABEL_COLORS[value]! })), "lung");
+    if (this.s.density) {
+      const low = this.lowAttenuationMask();
+      if (low.includes(1)) await show(low, [{ value: 1, label: "low attenuation", color: [255, 70, 70] }], "low attenuation");
+    }
+  }
+
+  async saveSeg(kind: "lung" | "laa"): Promise<SegmentationResult> {
+    const v = this.s.volume;
+    if (!v || !this.s.labels) throw new Refusal("not-segmented");
+    const text = `${kind === "lung" ? "lung" : `low attenuation ${this.s.threshold.operator} ${this.s.threshold.hu} HU`} (research)`;
+    return this.host.saveSegmentation({
+      reference: this.ref(),
+      grid: { dims: v.dims, spacing: v.spacing, ipp: v.ipp, iop: v.iop, sliceStep: v.sliceStep },
+      seriesDescription: text,
+      labels:
+        kind === "lung"
+          ? { data: this.s.labels, table: this.present().map((value) => ({ value, label: LABEL_NAMES[value]!, color: LABEL_COLORS[value]!, description: this.s.methodDetail.slice(0, 64) })) }
+          : { data: this.lowAttenuationMask(), table: [{ value: 1, label: "low attenuation area", color: [255, 70, 70] }] },
+    });
+  }
+
+  async saveSr(): Promise<SrResult> {
+    const r = await this.report();
+    return this.host.saveStructuredReport(this.target.tileId, {
+      seriesDescription: "Lung density (research)",
+      documentTitle: "CT lung low-attenuation analysis (research use only)",
+      groups: srGroups(r, this.target.seriesUid),
+      findings: srFindings(r),
+    });
+  }
+
+  async saveCsv(): Promise<SaveFileResult> {
+    const text = toCsv(await this.report());
+    return this.host.file.saveAs({ defaultName: "lung-density.csv", bytes: new TextEncoder().encode(text), filters: [{ name: "CSV", extensions: ["csv"] }] });
+  }
+
+  /** 説明用の画像: 選んだ断面（上・中・下）を横に並べ、数値を添える。 */
+  async renderFigure(): Promise<HTMLCanvasElement> {
+    const r = await this.report();
+    const v = this.s.volume!;
+    if (!r.levels.length) throw new Refusal("no-levels");
+    const [nx, ny] = v.dims;
+    const width = nx * r.levels.length;
+    const text = Math.round(width / 40);
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = ny + text * 5;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    r.levels.forEach((row, i) => {
+      const image = ctx.createImageData(nx, ny);
+      image.data.set(renderSlice(v.data, this.s.labels!, v, this.s.levels[row.level]!, this.s.threshold));
+      ctx.putImageData(image, i * nx, 0);
+      ctx.fillStyle = "#fff";
+      ctx.font = `${text}px sans-serif`;
+      const name = { upper: "上肺野", middle: "中肺野", lower: "下肺野" }[row.level];
+      ctx.fillText(`${name}（${row.sliceNumber} 枚目）`, i * nx + text, ny + text * 1.4);
+      ctx.fillText(`低吸収域 ${row.total.laaPercent?.toFixed(1) ?? "—"} %`, i * nx + text, ny + text * 2.7);
+      ctx.fillText("R", i * nx + text / 2, ny / 2);
+    });
+    const all = r.density.regions[0]!;
+    ctx.fillText(`全肺 低吸収域 ${all.laaPercent.toFixed(1)} %（${this.s.threshold.operator} ${this.s.threshold.hu} HU）　研究用。診断には使いません。`, text, ny + text * 4.4);
+    return canvas;
+  }
+
+  async saveFigure(): Promise<SaveFileResult> {
+    const canvas = await this.renderFigure();
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Refusal("png-failed");
+    return this.host.file.saveAs({ defaultName: "lung-density.png", bytes: new Uint8Array(await blob.arrayBuffer()), filters: [{ name: "PNG", extensions: ["png"] }] });
+  }
+
+  async previousRecords(): Promise<SavedRecord[]> {
+    return parseRecords((await this.host.loadStore(this.target.patientKey)).json);
+  }
+
+  async saveRecord(): Promise<void> {
+    const doc = await this.host.loadStore(this.target.patientKey);
+    const record = toRecord(await this.report(), this.target.studyDate, this.target.seriesUid, new Date().toISOString());
+    const records = upsertRecord(parseRecords(doc.json), record);
+    const r = await this.host.saveStore(JSON.stringify({ records }), { patientKey: this.target.patientKey, version: doc.version });
+    if (!r.ok) throw new Refusal(r.conflict ? "store-conflict" : "store-failed", r.message);
+  }
+
+  async currentRecord(): Promise<SavedRecord> {
+    return toRecord(await this.report(), this.target.studyDate, this.target.seriesUid, new Date().toISOString());
+  }
+}
+
+const states = new Map<string, SeriesState>();
+
+export function sessionFor(host: Viewer2DPluginHost, target: ViewerTarget): Session {
+  let state = states.get(target.seriesUid);
+  if (!state) states.set(target.seriesUid, (state = new SeriesState()));
+  return new Session(host, target, state);
+}
+
+export function forgetStates(): void {
+  states.clear();
+}

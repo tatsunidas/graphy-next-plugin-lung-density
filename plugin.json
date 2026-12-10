@@ -2,14 +2,81 @@
   "id": "vis-lung-density",
   "name": "肺野 低吸収域解析 (CT)",
   "version": "0.1.0",
-  "engines": { "graphy": ">=0.6.8", "os": ["win32", "darwin", "linux"] },
+  "engines": {
+    "graphy": ">=0.6.8",
+    "os": [
+      "win32",
+      "darwin",
+      "linux"
+    ]
+  },
   "description": "Quantify low-attenuation areas (emphysema), percentile densities and volumes of the lungs and lobes on chest CT. Lobes by TotalSegmentator on a compute endpoint, or a local threshold-based lung extraction. Research use only - not a diagnostic device.",
   "author": "Visionary Imaging Services, Inc.",
   "homepage": "https://github.com/tatsunidas/graphy-next-plugin-lung-density",
   "license": "MIT",
-  "contributes": ["viewer2d.menu.analysis"],
+  "contributes": [
+    "viewer2d.menu.analysis"
+  ],
   "category": "analysis",
   "ui": "ui.js",
-  "permissions": ["remote-compute", "ai-tools"],
-  "aiTools": []
+  "permissions": [
+    "remote-compute",
+    "ai-tools"
+  ],
+  "aiTools": [
+    {
+      "name": "get_conditions",
+      "description": "Read CT acquisition and reconstruction settings of the displayed series that affect lung densitometry, with caveats (read only).",
+      "effect": "read",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "compute_density",
+      "description": "Compute low-attenuation area percentage, 15th percentile density and volume of the lungs on the displayed chest CT. Uses the existing segmentation, otherwise a local threshold-based lung extraction; nothing is sent outside and nothing is saved. Research use only.",
+      "effect": "read",
+      "timeoutSec": 600,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "threshold_hu": {
+            "type": "integer",
+            "description": "LAA threshold in HU between -1024 and -500. Default -950."
+          },
+          "operator": {
+            "type": "string",
+            "enum": [
+              "<",
+              "<="
+            ],
+            "description": "Default <."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "get_results",
+      "description": "Return the lung densitometry results already computed for the displayed series (read only).",
+      "effect": "read",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "get_histogram",
+      "description": "Return the lung CT value histogram in 50 HU bins for the computed results (read only).",
+      "effect": "read",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ]
 }
