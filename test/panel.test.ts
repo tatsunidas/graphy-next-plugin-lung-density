@@ -16,6 +16,7 @@ HTMLCanvasElement.prototype.getContext = (() => ({
 HTMLCanvasElement.prototype.toBlob = function (done: BlobCallback) {
   done({ arrayBuffer: async () => new ArrayBuffer(8) } as Blob);
 };
+HTMLCanvasElement.prototype.toDataURL = () => "data:image/png;base64,AAAA";
 
 function fakeHost(o: PhantomOptions & { modality?: string; env?: object } = {}) {
   const p = phantom(o);
@@ -151,5 +152,48 @@ describe("AI ツール", () => {
     const other = (await aiTools.compute_density!({ threshold_hu: -800 }, host)) as { threshold: string };
     expect(other.threshold).toBe("< -800 HU");
     expect(((await aiTools.get_results!({}, host)) as { threshold: string }).threshold).toBe("< -950 HU");
+  });
+
+  it("レポート: PDF は患者の情報を載せて保存し、AI ツールや記録には残さない", { timeout: 60000 }, async () => {
+    const { host, calls } = fakeHost();
+    const h = host as unknown as Record<string, unknown>;
+    const html: string[] = [];
+    h.renderPdf = async (req: { html: string }) => (html.push(req.html), { ok: true, bytes: new TextEncoder().encode("%PDF-1.4") });
+    h.saveEncapsulatedPdf = async (tile: string, req: unknown) => ((calls.dicomPdf ??= []).push([tile, req]), { ok: true });
+    activate(host);
+    $<HTMLInputElement>("ld-mode-classic")!.click();
+    click("ld-run");
+    await done();
+    click("ld-tab-output");
+    $<HTMLTextAreaElement>("ld-report-findings")!.value = "所見の文";
+    $<HTMLTextAreaElement>("ld-report-findings")!.dispatchEvent(new Event("input"));
+    click("ld-out-pdf");
+    await done();
+    expect(html[0]).toContain("SECRET NAME");
+    expect(html[0]).toContain("所見の文");
+    expect(calls.saveAs!.at(-1)).toMatchObject({ defaultName: "lung-density-report.pdf" });
+    click("ld-out-dicom-pdf");
+    await done();
+    expect(calls.dicomPdf![0]).toMatchObject(["t1", { studyInstanceUid: "1.1" }]);
+    click("ld-out-sr");
+    await done();
+    expect(calls.sr![0]).toMatchObject({ studyInstanceUid: "1.1" });
+    expect(JSON.stringify(calls.sr)).not.toContain("SECRET");
+  });
+
+  it("タイルの検査が変わったら保存しない。保存の口が無い本体では DICOM-PDF を押せない", { timeout: 60000 }, async () => {
+    const { host, calls, target } = fakeHost();
+    activate(host);
+    $<HTMLInputElement>("ld-mode-classic")!.click();
+    click("ld-run");
+    await done();
+    click("ld-tab-output");
+    expect($<HTMLButtonElement>("ld-out-dicom-pdf")!.disabled).toBe(true);
+    expect($("ld-no-dicom-pdf")).not.toBeNull();
+    (host as unknown as { getTargets: () => unknown[] }).getTargets = () => [{ ...target, studyUid: "9.9" }];
+    click("ld-out-sr");
+    await done();
+    expect(calls.sr).toBeUndefined();
+    expect(status()).toContain("タイルの検査が変わった");
   });
 });

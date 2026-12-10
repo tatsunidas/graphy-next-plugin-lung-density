@@ -25,6 +25,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
   let working = false;
   let env: EnvProblem | null = null;
   const roles = new Map<string, number>();
+  const reportInput = { findings: "", author: "" };
   const threshold = { ...s.threshold };
 
   const status = el("div", { testid: "ld-status", style: `font-size:12px;color:${COLORS.muted};min-height:18px` });
@@ -367,11 +368,36 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
         action(t("低吸収域を SEG で保存", "Save LAA (SEG)"), "ld-out-seg-laa", async () => saved(await session.saveSeg("laa"))),
       ),
       row(
-        action(t("数値を SR で保存", "Save SR"), "ld-out-sr", async () => saved(await session.saveSr())),
         action(t("CSV を保存", "Save CSV"), "ld-out-csv", async () => saved(await session.saveCsv())),
         action(t("説明用の画像（PNG）を保存", "Save figure (PNG)"), "ld-out-png", async () => saved(await session.saveFigure())),
       ),
       note(t("CSV には患者の名前や ID を入れません。説明用の画像には「3 断面」で指定した断面が並びます。", "The CSV carries no patient name or ID. The figure shows the chosen levels.")),
+      ...reportSection(action),
+    ];
+  }
+
+  function reportSection(action: (label: string, id: string, job: () => Promise<string | void>) => HTMLButtonElement): Node[] {
+    const findings = el("textarea", {
+      testid: "ld-report-findings", rows: 4, value: reportInput.findings,
+      style: `background:${COLORS.panel};color:${COLORS.text};border:1px solid ${COLORS.line};border-radius:4px;padding:4px 8px;font:inherit;width:100%;box-sizing:border-box;flex:none`,
+    });
+    findings.oninput = () => (reportInput.findings = findings.value);
+    const author = input({ type: "text", testid: "ld-report-author", value: reportInput.author, maxLength: 64 });
+    author.oninput = () => (reportInput.author = author.value);
+    const dicom = action(t("DICOM-PDF で保存", "Save DICOM-PDF"), "ld-out-dicom-pdf", async () => saved(await session.saveDicomPdf(t, reportInput)));
+    if (!session.canSaveDicomPdf()) dicom.disabled = true;
+    return [
+      el("div", { textContent: t("レポート", "Report"), style: `border-bottom:1px solid ${COLORS.line};margin-top:6px;font-weight:bold` }),
+      el("label", {}, t("所見（空なら載せません）", "Findings (omitted when empty)")),
+      findings,
+      row(t("作成者", "Author"), author),
+      row(
+        action(t("PDF を保存", "Save PDF"), "ld-out-pdf", async () => saved(await session.savePdf(t, reportInput))),
+        dicom,
+        action(t("SR で保存", "Save SR"), "ld-out-sr", async () => saved(await session.saveSr(reportInput))),
+      ),
+      note(t("PDF と DICOM-PDF には患者の氏名・ID・生年月日と検査の情報を載せます。扱いに注意してください。", "PDF and DICOM-PDF contain patient name, ID, birth date and study information.")),
+      ...(session.canSaveDicomPdf() ? [] : [note(t("DICOM-PDF の保存は、本体の新しい版で使えます。", "Saving DICOM-PDF requires a newer version of the application."), COLORS.warn, "ld-no-dicom-pdf")]),
     ];
   }
 

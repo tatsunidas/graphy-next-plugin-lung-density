@@ -5,11 +5,14 @@ import { type Conditions, EMPTY_CONDITIONS, parseConditions, warnings } from "..
 import { isAxial, pixelAreaMm2, sliceSpacingMm } from "../core/grid";
 import { DEFAULT_THRESHOLD, sliceStats, type Threshold } from "../core/indices";
 import { isLung, L, LABEL_COLORS, LABEL_NAMES } from "../core/labels";
+import { parsePatient } from "../core/patient";
 import { renderSlice } from "../core/render";
+import { reportHtml } from "../core/reportHtml";
 import { type LevelRow, type Method, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
 import { carinaSlice, type TracheaAir } from "../core/tracheaAir";
 import type { Scores } from "../core/visualScore";
 import type { DensityResult } from "../core/indices";
+import { type Tr } from "../ui/text";
 import { Cancelled, runTask, type Running } from "./worker";
 
 declare const __PLUGIN_VERSION__: string | undefined;
@@ -32,6 +35,12 @@ export interface EnvProblem {
 }
 
 export type LevelName = LevelRow["level"];
+
+/** レポートに載せる、利用者が書く欄。 */
+export interface ReportInput {
+  findings?: string;
+  author?: string;
+}
 
 /** マスクの名前から役を推定する（このプラグインの名前と、TotalSegmentator の名前）。分からなければ 0。 */
 export function guessRole(name: string): number {
@@ -82,14 +91,24 @@ export class Session {
     return { studyUid: this.target.studyUid, seriesUid: this.target.seriesUid };
   }
 
-  async loadConditions(): Promise<void> {
+  private async tags(): Promise<unknown> {
     const t = this.target;
-    if (!t.sopInstanceUid) return;
-    const url = `${t.apiBase}/api/studies/${encodeURIComponent(t.studyUid)}/series/${encodeURIComponent(t.seriesUid)}/instances/${encodeURIComponent(t.sopInstanceUid)}/tags`;
+    const url = `${t.apiBase}/api/studies/${encodeURIComponent(t.studyUid)}/series/${encodeURIComponent(t.seriesUid)}/instances/${encodeURIComponent(t.sopInstanceUid!)}/tags`;
     const res = await fetch(url);
     if (!res.ok) throw new Refusal("tags-unavailable", `HTTP ${res.status}`);
-    this.s.conditions = parseConditions(await res.json());
+    return res.json();
+  }
+
+  async loadConditions(): Promise<void> {
+    if (!this.target.sopInstanceUid) return;
+    this.s.conditions = parseConditions(await this.tags());
     this.s.conditionsRead = true;
+  }
+
+  /** パネルを開いた後にタイルの表示が別の検査へ変わっていたら、保存しない。 */
+  private assertSameStudy(): void {
+    const now = this.host.getTargets().find((x) => x.tileId === this.target.tileId);
+    if (now && now.studyUid !== this.target.studyUid) throw new Refusal("tile-changed");
   }
 
   async ensureVolume(onProgress: Progress): Promise<PluginVolume> {
@@ -364,13 +383,79 @@ export class Session {
     });
   }
 
-  async saveSr(): Promise<SrResult> {
+  async saveSr(input: ReportInput = {}): Promise<SrResult> {
     const r = await this.report();
+    this.assertSameStudy();
     return this.host.saveStructuredReport(this.target.tileId, {
+      studyInstanceUid: this.target.studyUid,
       seriesDescription: "Lung density (research)",
       documentTitle: "CT lung low-attenuation analysis (research use only)",
+      observerName: input.author?.trim() || undefined,
       groups: srGroups(r, this.target.seriesUid),
-      findings: srFindings(r),
+      findings: srFindings(r, input.findings),
+    });
+  }
+
+  /** 指定した断面の画像（文字を入れない）。 */
+  private levelImages(r: Report): Partial<Record<LevelName, string>> {
+    const v = this.s.volume!;
+    const [nx, ny] = v.dims;
+    const out: Partial<Record<LevelName, string>> = {};
+    for (const row of r.levels) {
+      const slice = document.createElement("canvas");
+      slice.width = nx;
+      slice.height = ny;
+      const image = slice.getContext("2d")!.createImageData(nx, ny);
+      image.data.set(renderSlice(v.data, this.s.labels!, v, this.s.levels[row.level]!, this.s.threshold));
+      slice.getContext("2d")!.putImageData(image, 0, 0);
+      // 画素が正方でない画像は、実寸の縦横比に直す
+      const canvas = document.createElement("canvas");
+      canvas.width = nx;
+      canvas.height = Math.round(ny * (v.spacing[1] / v.spacing[0]));
+      canvas.getContext("2d")!.drawImage(slice, 0, 0, canvas.width, canvas.height);
+      out[row.level] = canvas.toDataURL("image/png");
+    }
+    return out;
+  }
+
+  /** 患者・検査の情報を載せた印刷用の PDF。患者の情報はここで読み、状態に残さない。 */
+  private async renderReport(t: Tr, input: ReportInput): Promise<Uint8Array> {
+    const report = await this.report();
+    this.assertSameStudy();
+    if (!this.target.sopInstanceUid) throw new Refusal("tags-unavailable");
+    const html = reportHtml(t, {
+      report,
+      patient: parsePatient(await this.tags()),
+      flags: this.s.flags,
+      levelImages: this.levelImages(report),
+      findings: input.findings ?? "",
+      author: input.author ?? "",
+      createdAt: new Date().toLocaleString("sv-SE"),
+    });
+    const pdf = await this.host.renderPdf({ html, pageSize: "A4" });
+    if (!pdf.ok) throw new Refusal(pdf.error === "desktop-only" ? "desktop-only" : "pdf-failed", pdf.error);
+    return pdf.bytes;
+  }
+
+  async savePdf(t: Tr, input: ReportInput): Promise<SaveFileResult> {
+    const bytes = await this.renderReport(t, input);
+    return this.host.file.saveAs({ defaultName: "lung-density-report.pdf", bytes, filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  }
+
+  /** 本体に Encapsulated PDF の保存の口があるか。 */
+  canSaveDicomPdf(): boolean {
+    return typeof this.host.saveEncapsulatedPdf === "function";
+  }
+
+  async saveDicomPdf(t: Tr, input: ReportInput): Promise<SrResult> {
+    if (!this.canSaveDicomPdf()) throw new Refusal("no-dicom-pdf");
+    const pdf = await this.renderReport(t, input);
+    this.assertSameStudy();
+    return this.host.saveEncapsulatedPdf(this.target.tileId, {
+      studyInstanceUid: this.target.studyUid,
+      pdf,
+      documentTitle: "CT lung low-attenuation analysis report (research use only)",
+      seriesDescription: "Lung density report",
     });
   }
 

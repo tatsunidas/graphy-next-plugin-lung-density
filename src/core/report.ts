@@ -1,4 +1,4 @@
-/** 結果の記録と、CSV・SR・前回比較。患者の名前・ID は含めない。 */
+/** 結果の記録と、CSV・SR・前回比較。患者の名前・ID は含めない（印刷用のレポートは reportHtml.ts）。 */
 import type { SrMeasurementGroup } from "../../graphy-plugin";
 import type { Conditions, Warning } from "./conditions";
 import type { DensityResult, RegionStats, SliceSide, Threshold } from "./indices";
@@ -118,10 +118,19 @@ export function srGroups(r: Report, seriesUid: string): SrMeasurementGroup[] {
       measurements: [{ type: "score", name: "visual emphysema score (0-24)", value: total }],
     });
   }
+  for (const l of r.levels) {
+    const measurements = (["total", "right", "left"] as const).flatMap((side) => {
+      const v = l[side].laaPercent;
+      return v === null ? [] : [{ type: "percent" as const, name: `${name} ${side}`, value: v }];
+    });
+    if (measurements.length) {
+      groups.push({ trackingId: `level ${l.level}`, findingText: `${l.level} level, slice ${l.sliceNumber}`, seriesInstanceUid: seriesUid, measurements });
+    }
+  }
   return groups;
 }
 
-export function srFindings(r: Report): { label: string; text: string }[] {
+export function srFindings(r: Report, reader = ""): { label: string; text: string }[] {
   const perc = r.density.regions.filter((x) => ["all", "right", "left"].includes(x.id))
     .map((x) => `${REGION_NAMES[x.id]!.en}: Perc15 ${x.perc15} HU, Perc1 ${x.perc1} HU`).join("; ");
   const p = r.provenance;
@@ -130,6 +139,7 @@ export function srFindings(r: Report): { label: string; text: string }[] {
     { label: "Segmentation", text: `${p.method} (${p.methodDetail}); visually confirmed: ${p.visuallyConfirmed ? "yes" : "no"}` },
     { label: "Acquisition", text: conditionsText(r.conditions) },
     { label: "Note", text: `vis-lung-density ${p.pluginVersion}. Research use only; not for diagnosis.` },
+    ...(reader.trim() ? [{ label: "Reader findings", text: reader.trim() }] : []),
   ];
 }
 
