@@ -1,0 +1,15 @@
+{
+  "id": "vis-lung-density",
+  "name": "肺野 低吸収域解析 (CT)",
+  "version": "0.1.0",
+  "engines": { "graphy": ">=0.6.8", "os": ["win32", "darwin", "linux"] },
+  "description": "Quantify low-attenuation areas (emphysema), percentile densities and volumes of the lungs and lobes on chest CT. Lobes by TotalSegmentator on a compute endpoint, or a local threshold-based lung extraction. Research use only - not a diagnostic device.",
+  "author": "Visionary Imaging Services, Inc.",
+  "homepage": "https://github.com/tatsunidas/graphy-next-plugin-lung-density",
+  "license": "MIT",
+  "contributes": ["viewer2d.menu.analysis"],
+  "category": "analysis",
+  "ui": "ui.js",
+  "permissions": ["remote-compute", "ai-tools"],
+  "aiTools": []
+}
