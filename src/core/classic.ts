@@ -17,6 +17,14 @@ export const CLASSIC = {
   tracheaRunMm: 10,
   /** 追跡中の断面積が、気管の断面積のこの倍を超えたら肺へ漏れたとみなして止める。 */
   leakFactor: 2.5,
+  /**
+   * 気管の壁が薄い断面では、管の中の空気が部分容積の画素を通して肺とつながる。そのときは直前の断面の管から
+   * growMm 以内に限り、空気に近い順に厳しいしきい値でやり直す。
+   */
+  growMm: 3,
+  strictHu: [-800, -850, -900, -950] as readonly number[],
+  /** 分かれた 2 本がこの長さまで両方続けば分岐部とする（喉頭の周りの行き止まりを除く）。 */
+  confirmMm: 10,
   /** 分岐部より下で主気管支を追う長さ。 */
   bronchusLengthMm: 40,
   /** 肺とみなす連結成分: 最大の成分に対する体積比と、最大の成分の最小体積。 */
@@ -228,7 +236,7 @@ export function extractLungs(data: Float32Array, grid: Grid, opts: ClassicOption
 
   // 気管と主気管支
   progress(0.3, "airway");
-  const airway = trackAirway(inside, grid, bodyX, flags);
+  const airway = trackAirway(data, inside, grid, bodyX, flags);
 
   // 肺の候補
   progress(0.5, "components");
@@ -337,7 +345,7 @@ interface Airway {
 }
 
 /** 頭側から気管の種を探し、断面の重なりをたどって分岐部と主気管支を追う。 */
-function trackAirway(inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags: Set<ClassicFlag>): Airway {
+function trackAirway(data: Float32Array, inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags: Set<ClassicFlag>): Airway {
   const [nx, ny] = grid.dims;
   const nxy = nx * ny;
   const px = pixelAreaMm2(grid);
@@ -352,6 +360,54 @@ function trackAirway(inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags:
     return comps.filter((c) => ids.has(c.id));
   };
 
+  const mapB = new Int32Array(nxy);
+  const near = new Uint8Array(nxy);
+  const strict = new Uint8Array(nxy);
+  const steps = Math.max(1, Math.round(CLASSIC.growMm / columnSpacingMm(grid)));
+  /** 漏れた断面を、直前の管の近くに限って厳しいしきい値で取り直す。 */
+  const retry = (k: number, branch: number[], maxArea: number): Comp2d[] => {
+    near.fill(0);
+    let front = branch;
+    for (const p of branch) near[p] = 1;
+    for (let s = 0; s < steps; s++) {
+      const next: number[] = [];
+      for (const p of front) {
+        const i = p % nx;
+        for (const q of [i > 0 ? p - 1 : -1, i < nx - 1 ? p + 1 : -1, p - nx, p + nx]) {
+          if (q >= 0 && q < nxy && !near[q]) {
+            near[q] = 1;
+            next.push(q);
+          }
+        }
+      }
+      front = next;
+    }
+    for (const t of CLASSIC.strictHu) {
+      for (let p = 0; p < nxy; p++) strict[p] = near[p] && inside[k * nxy + p] && data[k * nxy + p]! < t ? 1 : 0;
+      const comps = components2d(strict, nx, ny, mapB);
+      const ids = new Set<number>();
+      for (const p of branch) if (mapB[p]) ids.add(mapB[p]!);
+      const ok = comps.filter((c) => ids.has(c.id) && c.pixels.length <= maxArea);
+      if (ok.length) return ok;
+    }
+    return [];
+  };
+
+  /** order[at] の管を下へたどり、続いた枚数を返す（最大 limit）。 */
+  const survives = (at: number, start: number[], maxArea: number, limit: number): number => {
+    let branch = start;
+    for (let n = 1; n <= limit; n++) {
+      const k = order[at + n];
+      if (k === undefined) return limit; // 画像の端まで続いた
+      const found = overlapping(branch, slice(k));
+      let ok = found.filter((c) => c.pixels.length <= maxArea);
+      if (found.length > ok.length) ok = retry(k, branch, maxArea);
+      if (!ok.length) return n - 1;
+      branch = ok.reduce((a, b) => (b.pixels.length > a.pixels.length ? b : a)).pixels;
+    }
+    return limit;
+  };
+
   const run = Math.max(2, Math.round(CLASSIC.tracheaRunMm / dz));
   const looksLikeTrachea = (c: Comp2d, k: number) => {
     const area = c.pixels.length * px;
@@ -363,9 +419,10 @@ function trackAirway(inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags:
     return Math.abs(x - bodyX[k]!) <= CLASSIC.tracheaOffsetMm;
   };
 
-  // 種: 上半分で、run 枚続けて気管らしい形が重なる最初の位置
-  let seed: { at: number; pixels: number[] } | null = null;
-  for (let at = 0; at < Math.ceil(order.length * 0.5) && !seed; at++) {
+  type Seed = { at: number; pixels: number[] };
+  // 起点: 上半分で、run 枚続けて気管らしい形が重なる位置（from より下で最初のもの）
+  const findSeed = (from: number): Seed | null => {
+  for (let at = from; at < Math.ceil(order.length * 0.5); at++) {
     const k = order[at]!;
     for (const c of slice(k).filter((x) => looksLikeTrachea(x, k))) {
       let prev = c.pixels;
@@ -380,18 +437,18 @@ function trackAirway(inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags:
         if (next.length) prev = next[0]!.pixels;
         else ok = false;
       }
-      if (ok) {
-        seed = { at, pixels: c.pixels };
-        break;
-      }
+      if (ok) return { at, pixels: c.pixels };
       slice(k); // map をこの断面に戻す
     }
   }
-  if (!seed) {
-    flags.add("no-trachea");
-    return { labels, carinaZ: null, midX: null };
-  }
+  return null;
+  };
 
+  /** 起点から下へ追う。last はたどれた最後の位置。 */
+  const follow = (seed: Seed) => {
+  labels.fill(0);
+  let leaked = false;
+  let last = seed.at;
   const areas: number[] = [];
   const mark = (k: number, pixels: number[], label: number) => {
     for (const p of pixels) labels[k * nxy + p] = label;
@@ -419,12 +476,24 @@ function trackAirway(inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags:
     const next: number[][] = [];
     for (const branch of branches) {
       const found = overlapping(branch, comps);
-      const ok = found.filter((c) => c.pixels.length <= maxArea);
-      if (found.length > ok.length) flags.add("airway-leak");
+      let ok = found.filter((c) => c.pixels.length <= maxArea);
+      if (found.length > ok.length) {
+        ok = retry(k, branch, maxArea);
+        if (!ok.length) leaked = true;
+      }
       if (carinaAt < 0 && ok.length >= 2) {
+        const two = [...ok].sort((a, b) => b.pixels.length - a.pixels.length).slice(0, 2);
+        const limit = Math.max(2, Math.round(CLASSIC.confirmMm / dz));
+        const length = two.map((c) => survives(at, c.pixels, maxArea, limit));
+        slice(k); // map をこの断面に戻す
+        if (length[0]! < limit || length[1]! < limit) {
+          const main = length[1]! > length[0]! ? two[1]! : two[0]!;
+          mark(k, main.pixels, L.TRACHEA);
+          next.push(main.pixels);
+          continue;
+        }
         carinaAt = at;
         carinaZ = world(grid, 2, (nx - 1) / 2, (ny - 1) / 2, k);
-        const two = [...ok].sort((a, b) => b.pixels.length - a.pixels.length).slice(0, 2);
         midX = (world(grid, 0, two[0]!.sumI / two[0]!.pixels.length, two[0]!.sumJ / two[0]!.pixels.length, k) +
           world(grid, 0, two[1]!.sumI / two[1]!.pixels.length, two[1]!.sumJ / two[1]!.pixels.length, k)) / 2;
         for (const c of two) {
@@ -439,16 +508,38 @@ function trackAirway(inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags:
       if (carinaAt < 0 || ok.length === 1) next.push(ok[0]!.pixels);
     }
     branches = next;
+    if (branches.length) last = at;
     if (carinaAt < 0 && branches.length) {
       areas.push(branches[0]!.length);
       if (areas.length >= run) maxArea = median(areas) * CLASSIC.leakFactor;
     }
   }
-  if (carinaZ === null) {
-    flags.add("no-carina");
-    midX = world(grid, 0, seed.pixels.reduce((s, p) => s + (p % nx), 0) / seed.pixels.length, (ny - 1) / 2, order[seed.at]!);
+  if (carinaZ === null) midX = world(grid, 0, seed.pixels.reduce((s, p) => s + (p % nx), 0) / seed.pixels.length, (ny - 1) / 2, order[seed.at]!);
+  return { carinaZ, midX, leaked, last };
+  };
+
+  // 分岐部まで追えない起点（喉頭の周りなど）は捨てて、その下の起点でやり直す。どれも駄目なら一番長く追えた起点を採る
+  let best: { seed: Seed; length: number } | null = null;
+  let result: ReturnType<typeof follow> | null = null;
+  for (let from = 0, seed = findSeed(0); seed; seed = findSeed(from)) {
+    const r = follow(seed);
+    if (r.carinaZ !== null) {
+      result = r;
+      break;
+    }
+    if (!best || r.last - seed.at > best.length) best = { seed, length: r.last - seed.at };
+    from = Math.max(r.last, seed.at + run) + 1;
   }
-  return { labels, carinaZ, midX };
+  if (!result) {
+    if (!best) {
+      flags.add("no-trachea");
+      return { labels, carinaZ: null, midX: null };
+    }
+    result = follow(best.seed);
+    flags.add("no-carina");
+  }
+  if (result.leaked) flags.add("airway-leak");
+  return { labels, carinaZ: result.carinaZ, midX: result.midX };
 }
 
 /** 左右がつながった成分を、断面内で細らせて 2 つに割れた所を種にして戻す。割れなければ正中で分ける。 */

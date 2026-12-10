@@ -101,6 +101,15 @@ describe("気管内空気と分岐部", () => {
     expect(Math.abs(-148.75 + 2.5 * k - (40 - (7 * 20) / 22))).toBeLessThanOrEqual(2.5);
   });
 
+  it("気管のラベルが主気管支まで含んでいても、分かれる高さを分岐部にする", () => {
+    const p = phantom();
+    const labels = new Uint8Array(p.data.length);
+    for (let i = 0; i < p.data.length; i++) if (p.data[i] === TRACHEA_AIR) labels[i] = L.TRACHEA;
+    const z = -148.75 + 2.5 * carinaSlice(labels, p.grid)!;
+    expect(Math.abs(z - (40 - (7 * 20) / 22))).toBeLessThanOrEqual(2.5);
+    expect(tracheaAir(p.data, labels, p.grid)!.meanHu).toBe(TRACHEA_AIR);
+  });
+
   it("気管が無ければ測らない", () => {
     expect(tracheaAir(new Float32Array(8), new Uint8Array(8), { dims: [2, 2, 2], indexToWorld: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] })).toBeNull();
   });

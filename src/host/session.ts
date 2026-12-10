@@ -271,8 +271,10 @@ export class Session {
     const r = await this.runDensity(threshold, onProgress);
     this.s.threshold = { ...threshold };
     this.s.density = r.density;
-    this.s.tracheaAir = r.tracheaAir;
-    if (this.s.levels.middle === undefined) {
+    // 分岐部が分からない抽出では、気管とした所が気管とは限らないので使わない
+    const carinaKnown = !this.s.flags.includes("no-carina") && !this.s.flags.includes("no-trachea");
+    this.s.tracheaAir = carinaKnown ? r.tracheaAir : null;
+    if (carinaKnown && this.s.levels.middle === undefined) {
       const k = carinaSlice(this.s.labels!, this.s.volume!);
       if (k !== null) this.s.levels.middle = k;
     }
