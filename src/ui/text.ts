@@ -65,3 +65,25 @@ export function warningText(t: Tr, warning: string): string {
   };
   return m[warning] ? t(...m[warning]!) : warning;
 }
+
+/** 計算の途中の段階の表示名。知らない名前はそのまま出す。 */
+export function stageText(t: Tr, stage: string): string {
+  const slow = t("CPU のため数十分かかることがあります", "on CPU; this can take tens of minutes");
+  const names: Record<string, string> = {
+    start: t("計算機に接続", "connecting"),
+    done: t("計算機の処理が終了", "compute finished"),
+    download: t("結果を受け取っています", "downloading results"),
+    density: t("指標を計算", "computing indices"),
+    load: t("画像を読んでいます", "loading images"),
+    setup: t("準備", "setting up"),
+    packages: t("計算機の環境を確認", "checking packages"),
+    prepared: t("画像を変換", "converting"),
+    inference: t("推論を開始", "starting inference"),
+    "lobes-gpu": t("肺葉を推論中・GPU", "segmenting lobes on GPU"),
+    "lobes-cpu": `${t("肺葉を推論中", "segmenting lobes")}・${slow}`,
+    "airways-gpu": t("気道を推論中・GPU", "segmenting airways on GPU"),
+    "airways-cpu": `${t("気道を推論中", "segmenting airways")}・${slow}`,
+    inferred: t("結果をまとめています", "collecting results"),
+  };
+  return names[stage] ?? stage;
+}

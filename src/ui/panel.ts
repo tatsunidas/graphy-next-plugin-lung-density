@@ -6,12 +6,13 @@ import { mismatches, REGION_NAMES, thresholdText } from "../core/report";
 import { SCORE_SITES, totalScore } from "../core/visualScore";
 import { type EnvProblem, guessRole, type LevelName, PLUGIN_VERSION, Refusal, sessionFor } from "../host/session";
 import { button, COLORS, el, input, note, row, select, table } from "./dom";
-import { flagText, refusalText, translator, warningText } from "./text";
+import { flagText, refusalText, stageText, translator, warningText } from "./text";
 
 type Tab = "conditions" | "lungs" | "results" | "levels" | "output" | "compare";
 type Mode = "lobes-ai" | "classic" | "imported";
 
-const fmt = (v: number | null | undefined, d = 1) => (v === null || v === undefined ? "—" : v.toFixed(d));
+// 0 に丸まる負の値を「-0.0」にしない
+const fmt = (v: number | null | undefined, d = 1) => (v === null || v === undefined ? "—" : v.toFixed(d).replace(/^-(?=[0.]+$)/, ""));
 
 export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: PluginWindowHandle): void {
   const session = sessionFor(host, target);
@@ -56,18 +57,30 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     bar.style.display = "";
     cancel.style.display = "";
     bar.value = 0;
-    say(label);
+    const started = Date.now();
+    let stage = "";
+    const show = () => {
+      const seconds = Math.floor((Date.now() - started) / 1000);
+      const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+      say(`${label}${stage ? `（${stageText(t, stage)}）` : ""} ${t("経過", "elapsed")} ${elapsed}`);
+    };
+    show();
+    const timer = setInterval(show, 1000);
     render();
     try {
       const message = await job((f, m) => {
         bar.value = f;
-        say(m ? `${label}（${m}）` : label);
+        stage = m;
+        show();
       });
+      clearInterval(timer);
       say(message ?? t("完了しました。", "Done."));
     } catch (e) {
+      clearInterval(timer);
       if (e instanceof Refusal) say(refusalText(t, e.code, e.message), e.code !== "cancelled");
       else say(`${t("失敗", "Failed")}: ${e instanceof Error ? e.message : String(e)}`, true);
     } finally {
+      clearInterval(timer);
       working = false;
       bar.style.display = "none";
       cancel.style.display = "none";

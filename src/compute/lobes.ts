@@ -127,9 +127,10 @@ def usable_gpu():
 
 def run(device):
     ts = api.totalsegmentator
+    print('__progress__', 0.2, 'lobes-' + device, flush=True)
     ts(a['input'], a['lobes'], ml=True, task='total', roi_subset=a['rois'], device=device, quiet=True)
-    print('__progress__', 0.55, 'lobes', flush=True)
     if a['airways']:
+        print('__progress__', 0.55, 'airways-' + device, flush=True)
         ts(a['input'], a['vessels'], ml=True, task='lung_vessels', device=device, quiet=True)
 
 device = 'gpu' if usable_gpu() else 'cpu'
@@ -153,12 +154,21 @@ args_path = os.path.join(work, 'run-args.json')
 info_path = os.path.join(work, 'run-info.json')
 json.dump(args, open(args_path, 'w', encoding='utf-8'))
 stage('inference', 0.2)
-proc = subprocess.run([sys.executable, '-c', RUNNER, args_path, info_path], capture_output=True, encoding='utf-8', errors='replace',
-                      env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
-if proc.stdout:
-    print(proc.stdout[-4000:], flush=True)
+err_path = os.path.join(work, 'run-error.log')
+with open(err_path, 'w', encoding='utf-8') as err:
+    # 途中の段階を画面へ届けるため、出力はためずに流す
+    proc = subprocess.Popen([sys.executable, '-c', RUNNER, args_path, info_path], stdout=subprocess.PIPE, stderr=err, encoding='utf-8',
+                            errors='replace', env={**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1'})
+    try:
+        for line in proc.stdout:
+            print(line, end='', flush=True)
+        proc.wait()
+    except BaseException:
+        proc.kill()
+        raise
 if proc.returncode != 0:
-    tail = (proc.stderr or '').strip().splitlines()[-30:]
+    with open(err_path, encoding='utf-8', errors='replace') as f:
+        tail = f.read().strip().splitlines()[-30:]
     print('\n'.join(tail), file=sys.stderr, flush=True)
     last = next((l for l in reversed(tail) if l.strip()), 'unknown error')
     raise RuntimeError('totalseg-failed: ' + last[:500])
