@@ -36,7 +36,7 @@
     },
     {
       "name": "compute_density",
-      "description": "Compute low-attenuation area percentage, 15th percentile density and volume of the lungs on the displayed chest CT. Uses the existing segmentation, otherwise a local threshold-based lung extraction; nothing is sent outside and nothing is saved. Research use only.",
+      "description": "Compute low-attenuation area %, 15th percentile density and volume of the lungs on the displayed chest CT, using the existing segmentation or a local threshold extraction. Nothing is sent outside or saved. Research use only.",
       "effect": "read",
       "timeoutSec": 600,
       "parameters": {
@@ -44,7 +44,9 @@
         "properties": {
           "threshold_hu": {
             "type": "integer",
-            "description": "LAA threshold in HU between -1024 and -500. Default -950."
+            "minimum": -1024,
+            "maximum": -500,
+            "description": "LAA threshold in HU. Default -950."
           },
           "operator": {
             "type": "string",

@@ -173,5 +173,12 @@ describe("AI ツールの宣言", () => {
     const manifest = JSON.parse(readFileSync("plugin.json", "utf-8"));
     expect(manifest.aiTools.map((x: { name: string }) => x.name).sort()).toEqual(Object.keys(aiTools).sort());
     expect(manifest.aiTools.every((x: { effect: string }) => x.effect === "read")).toBe(true);
+    // 本体はこの形に合わない宣言を黙って落とす（説明は 300 字まで、数値は上下限が必須）
+    for (const tool of manifest.aiTools) {
+      expect(tool.description.length, tool.name).toBeLessThanOrEqual(300);
+      for (const p of Object.values(tool.parameters.properties) as { type: string; minimum?: number; maximum?: number }[]) {
+        if (p.type !== "string") expect([typeof p.minimum, typeof p.maximum], tool.name).toEqual(["number", "number"]);
+      }
+    }
   });
 });
