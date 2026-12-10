@@ -70,6 +70,7 @@ export function warningText(t: Tr, warning: string): string {
 export function stageText(t: Tr, stage: string): string {
   const slow = t("CPU のため数十分かかることがあります", "on CPU; this can take tens of minutes");
   const names: Record<string, string> = {
+    upload: t("画像を送る準備", "preparing the upload"),
     start: t("計算機に接続", "connecting"),
     done: t("計算機の処理が終了", "compute finished"),
     download: t("結果を受け取っています", "downloading results"),
