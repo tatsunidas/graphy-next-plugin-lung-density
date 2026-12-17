@@ -1,4 +1,5 @@
 /** レポートに載せる患者・検査の情報。DICOM に無い項目は null のままにする（値を作らない）。 */
+import type { Tr } from "../ui/text";
 import type { TagRow } from "./conditions";
 
 export interface PatientInfo {
@@ -12,6 +13,11 @@ export interface PatientInfo {
   institution: string | null;
   seriesDescription: string | null;
 }
+
+const SEX: Record<string, [string, string]> = { M: ["男性", "Male"], F: ["女性", "Female"], O: ["その他", "Other"] };
+
+/** 性別（DICOM の M / F / O）を文言にする。それ以外の値はそのまま。 */
+export const sexLabel = (t: Tr, v: string): string => (SEX[v] ? t(...SEX[v]!) : v);
 
 /** 氏名（PN）を読める形にする。表記（ローマ字・漢字・かな）は「/」で並べる。 */
 export function personName(pn: string): string {

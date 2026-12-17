@@ -2,7 +2,6 @@
 import type { SrMeasurementGroup } from "../../graphy-plugin";
 import type { Conditions, Warning } from "./conditions";
 import type { DensityResult, RegionStats, SliceSide, Threshold } from "./indices";
-import { SCORE_SITES, type Scores, totalScore } from "./visualScore";
 import type { TracheaAir } from "./tracheaAir";
 
 export type Method = "lobes-ai" | "classic" | "imported";
@@ -31,7 +30,6 @@ export interface Report {
   warnings: Warning[];
   tracheaAir: TracheaAir | null;
   levels: LevelRow[];
-  scores: Scores;
 }
 
 export const REGION_NAMES: Record<string, { ja: string; en: string }> = {
@@ -63,9 +61,9 @@ export function conditionsText(c: Conditions): string {
 }
 
 export function toCsv(r: Report): string {
-  const lines = [["region", "voxels", "volume_mL", "laa_volume_mL", "laa_percent", "perc15_HU", "perc1_HU", "mean_HU"].join(",")];
+  const lines = [["region", "voxels", "volume_mL", "laa_volume_mL", "laa_percent", "perc15_HU", "perc1_HU", "mean_HU", "gas_fraction"].join(",")];
   for (const x of r.density.regions) {
-    lines.push([q(REGION_NAMES[x.id]?.en ?? x.id), x.voxels, f(x.volumeMl, 1), f(x.laaVolumeMl, 1), f(x.laaPercent), x.perc15, x.perc1, f(x.meanHu, 1)].join(","));
+    lines.push([q(REGION_NAMES[x.id]?.en ?? x.id), x.voxels, f(x.volumeMl, 1), f(x.laaVolumeMl, 1), f(x.laaPercent), x.perc15, x.perc1, f(x.meanHu, 1), f(x.gasFraction, 4)].join(","));
   }
   if (r.levels.length) {
     lines.push("", ["level", "slice", "side", "lung_area_cm2", "laa_area_cm2", "laa_percent"].join(","));
@@ -75,16 +73,13 @@ export function toCsv(r: Report): string {
       }
     }
   }
-  const total = totalScore(r.scores);
-  if (total !== null) {
-    lines.push("", "visual_score_site,score", ...SCORE_SITES.map((s) => `${s},${r.scores[s]}`), `total,${total}`);
-  }
   const p = r.provenance;
   lines.push(
     "",
     `# research use only - not for diagnosis`,
     `# threshold: ${thresholdText(r.density.threshold)}`,
     `# percentile: nearest-rank on integer HU`,
+    `# gas_fraction: mean of voxel HU / -1000 over the lung (unitless)`,
     `# segmentation: ${p.method} (${p.methodDetail}); visually confirmed: ${p.visuallyConfirmed ? "yes" : "no"}`,
     `# voxel_mm: ${p.voxelMm.map((v) => v.toFixed(3)).join(" x ")}`,
     `# acquisition: ${conditionsText(r.conditions)}`,
@@ -109,15 +104,6 @@ export function srGroups(r: Report, seriesUid: string): SrMeasurementGroup[] {
       { type: "meanValue", value: x.meanHu, unit: HU_UCUM },
     ],
   }));
-  const total = totalScore(r.scores);
-  if (total !== null) {
-    groups.push({
-      trackingId: "visual emphysema score",
-      findingText: "visual emphysema score, 6 zones (entered by the reader)",
-      seriesInstanceUid: seriesUid,
-      measurements: [{ type: "score", name: "visual emphysema score (0-24)", value: total }],
-    });
-  }
   for (const l of r.levels) {
     const measurements = (["total", "right", "left"] as const).flatMap((side) => {
       const v = l[side].laaPercent;

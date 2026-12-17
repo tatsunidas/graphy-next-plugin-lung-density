@@ -13,14 +13,13 @@ const report: Report = {
   density: {
     threshold: { hu: -950, operator: "<" },
     histogram: new Array(4000).fill(1),
-    regions: [{ id: "all", voxels: 10, volumeMl: 5000.4, laaVolumeMl: 617, laaPercent: 12.34, perc15: -941, perc1: -980, meanHu: -852.2 }],
+    regions: [{ id: "all", voxels: 10, volumeMl: 5000.4, laaVolumeMl: 617, laaPercent: 12.34, perc15: -941, perc1: -980, meanHu: -852.2, gasFraction: 0.8522 }],
   } as never,
   provenance: { pluginVersion: "9.9.9", method: "classic", methodDetail: "threshold", visuallyConfirmed: false, voxelMm: [0.7, 0.7, 1] },
   conditions: { ...EMPTY_CONDITIONS, kernel: "B31f" },
   warnings: ["thickness-unknown"],
   tracheaAir: null,
   levels: [{ level: "middle", sliceNumber: 42, right: side(10), left: side(null), total: side(11.5) }],
-  scores: {},
 };
 
 const doc = (patch: Partial<ReportDocument> = {}): ReportDocument => ({
@@ -48,7 +47,7 @@ describe("患者・検査の情報", () => {
 describe("印刷用のレポート", () => {
   it("患者・検査・数値を載せ、無い項目は「記載なし」、未確認を表示する", () => {
     const body = text(reportHtml(translator("ja"), doc()));
-    for (const s of ["山田 太郎", "ID-7", "2026-03-15", "男性", "12.3", "-941", "目視未確認", "診断には使わない", "42 枚目", "vis-lung-density 9.9.9"]) {
+    for (const s of ["山田 太郎", "ID-7", "2026-03-15", "男性", "12.3", "-941", "0.852", "Gas Fraction", "目視未確認", "診断には使わない", "42 枚目", "vis-lung-density 9.9.9"]) {
       expect(body).toContain(s);
     }
     expect(body).toMatch(/施設名\s*記載なし/);

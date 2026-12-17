@@ -80,6 +80,7 @@ export function stageText(t: Tr, stage: string): string {
     done: t("計算機の処理が終了", "compute finished"),
     download: t("結果を受け取っています", "downloading results"),
     density: t("指標を計算", "computing indices"),
+    mip: t("MIP を作成", "building MIPs"),
     load: t("画像を読んでいます", "loading images"),
     setup: t("準備", "setting up"),
     packages: t("計算機の環境を確認", "checking packages"),

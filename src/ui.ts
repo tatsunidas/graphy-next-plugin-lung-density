@@ -16,6 +16,6 @@ export function activate(host: PluginHost): void {
     h.notify(t("肺野の低吸収域: この GRAPHY-Next では使えません。本体を 0.6.8 以降に更新してください。", "Lung density: requires GRAPHY-Next 0.6.8 or later."));
     return;
   }
-  const win = h.openWindow({ title: t("肺野の低吸収域（研究用）", "Lung low-attenuation (research)"), width: 760, height: 860 });
+  const win = h.openWindow({ title: t("肺野の低吸収域（研究用）", "Lung low-attenuation (research)"), width: 1280, height: 900 });
   openPanel(h, target, win);
 }

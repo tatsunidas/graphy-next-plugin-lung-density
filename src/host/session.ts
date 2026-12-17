@@ -5,12 +5,12 @@ import { type Conditions, EMPTY_CONDITIONS, parseConditions, warnings } from "..
 import { isAxial, pixelAreaMm2, sliceSpacingMm } from "../core/grid";
 import { DEFAULT_THRESHOLD, sliceStats, type Threshold } from "../core/indices";
 import { isLung, L, LABEL_COLORS, LABEL_NAMES } from "../core/labels";
-import { parsePatient } from "../core/patient";
-import { renderSlice } from "../core/render";
+import { type PatientInfo, parsePatient } from "../core/patient";
+import type { Mips } from "../core/mip";
+import { FUSION_STOPS, GAS_STOPS, renderMip, renderSlice, type ViewMode } from "../core/render";
 import { reportHtml } from "../core/reportHtml";
 import { type LevelRow, type Method, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
 import { carinaSlice, type TracheaAir } from "../core/tracheaAir";
-import type { Scores } from "../core/visualScore";
 import type { DensityResult } from "../core/indices";
 import { type Tr } from "../ui/text";
 import { Cancelled, runTask, type Running } from "./worker";
@@ -75,7 +75,7 @@ export class SeriesState {
   conditions: Conditions = { ...EMPTY_CONDITIONS };
   conditionsRead = false;
   levels: Partial<Record<LevelName, number>> = {};
-  scores: Scores = {};
+  mips: Mips | null = null;
   /** 計算中。ボリュームの配列は Worker へ渡しているので、この間は読めない。 */
   busy = false;
   running: Running | null = null;
@@ -103,6 +103,12 @@ export class Session {
     if (!this.target.sopInstanceUid) return;
     this.s.conditions = parseConditions(await this.tags());
     this.s.conditionsRead = true;
+  }
+
+  /** 画面の上のバーに出す患者・検査の情報。読むたびに取り直し、状態には残さない。 */
+  async loadPatient(): Promise<PatientInfo> {
+    if (!this.target.sopInstanceUid) throw new Refusal("tags-unavailable");
+    return parsePatient(await this.tags());
   }
 
   /** パネルを開いた後にタイルの表示が別の検査へ変わっていたら、保存しない。 */
@@ -157,6 +163,7 @@ export class Session {
     this.s.flags = flags;
     this.s.confirmed = false;
     this.s.density = null;
+    this.s.mips = null;
     this.s.levels = {};
   }
 
@@ -235,13 +242,19 @@ export class Session {
     return { k: await this.sliceToK(stackIndex, v), stackIndex };
   }
 
+  /** タイルのスライス番号（0 始まり）とボリュームの k の対応: k = k0 + 番号 × dir。 */
+  async stackMap(): Promise<{ k0: number; dir: 1 | -1 }> {
+    const v = await this.ensureVolume(() => {});
+    const k0 = await this.sliceToK(0, v);
+    if (v.dims[2] < 2) return { k0, dir: 1 };
+    const k1 = await this.sliceToK(1, v);
+    return { k0, dir: k1 < k0 ? -1 : 1 };
+  }
+
   /** ボリュームの k を、タイルのスライス番号（0 始まり）にする。 */
   async stackIndexOf(k: number): Promise<number> {
-    const v = await this.ensureVolume(() => {});
-    if (v.dims[2] < 2) return 0;
-    const k0 = await this.sliceToK(0, v);
-    const k1 = await this.sliceToK(1, v);
-    return (k - k0) * (k1 - k0);
+    const { k0, dir } = await this.stackMap();
+    return (k - k0) * dir;
   }
 
   /** ROI マネージャのマスクを肺のラベルにする。roles は「segmentationId:segmentIndex」→ ラベル番号。 */
@@ -290,6 +303,7 @@ export class Session {
     const r = await this.runDensity(threshold, onProgress);
     this.s.threshold = { ...threshold };
     this.s.density = r.density;
+    this.s.mips = r.mips;
     // 分岐部が分からない抽出では、気管とした所が気管とは限らないので使わない
     const carinaKnown = !this.s.flags.includes("no-carina") && !this.s.flags.includes("no-trachea");
     this.s.tracheaAir = carinaKnown ? r.tracheaAir : null;
@@ -327,7 +341,6 @@ export class Session {
       warnings: this.s.conditionsRead ? warnings(this.s.conditions) : [],
       tracheaAir: this.s.tracheaAir,
       levels: await this.levelRows(),
-      scores: this.s.scores,
     };
   }
 
@@ -506,6 +519,78 @@ export class Session {
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
     if (!blob) throw new Refusal("png-failed");
     return this.host.file.saveAs({ defaultName: "lung-density.png", bytes: new Uint8Array(await blob.arrayBuffer()), filters: [{ name: "PNG", extensions: ["png"] }] });
+  }
+
+  /** 説明用の画像（フュージョン）: Ax と 3 枚の MIP を 2×2 に並べる。患者の情報は入れない。 */
+  async renderFusionFigure(t: Tr, mode: ViewMode, alpha: number, k: number): Promise<HTMLCanvasElement> {
+    const v = this.s.volume;
+    const mips = this.s.mips;
+    if (!v || !this.s.labels || !mips || !this.s.density) throw new Refusal("not-measured");
+    const [nx, ny] = v.dims;
+    const cell = 512;
+    const label = 22;
+    const th = this.s.threshold;
+    const tiles: { rgba: Uint8ClampedArray; w: number; h: number; aspect: number; caption: string }[] = [
+      { rgba: renderSlice(v.data, this.s.labels, v, k, th, mode, alpha), w: nx, h: ny, aspect: v.spacing[1] / v.spacing[0], caption: `Ax ${k + 1} / ${v.dims[2]}` },
+      { rgba: renderMip(mips.cor, mode, alpha, th, mips.rowOfK[k]!), w: mips.cor.width, h: mips.cor.height, aspect: mips.cor.aspect, caption: t("Cor MIP（両肺）", "Cor MIP (both lungs)") },
+      { rgba: renderMip(mips.sagR, mode, alpha, th, mips.rowOfK[k]!), w: mips.sagR.width, h: mips.sagR.height, aspect: mips.sagR.aspect, caption: t("右肺 Sag MIP", "Right lung Sag MIP") },
+      { rgba: renderMip(mips.sagL, mode, alpha, th, mips.rowOfK[k]!), w: mips.sagL.width, h: mips.sagL.height, aspect: mips.sagL.aspect, caption: t("左肺 Sag MIP", "Left lung Sag MIP") },
+    ];
+    const sized = tiles.map((x) => {
+      const scale = cell / x.w;
+      return { ...x, dw: cell, dh: Math.round(x.h * x.aspect * scale) };
+    });
+    const rowH = [Math.max(sized[0]!.dh, sized[1]!.dh), Math.max(sized[2]!.dh, sized[3]!.dh)];
+    const canvas = document.createElement("canvas");
+    canvas.width = cell * 2;
+    canvas.height = rowH[0]! + rowH[1]! + 70;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    sized.forEach((x, n) => {
+      const raw = document.createElement("canvas");
+      raw.width = x.w;
+      raw.height = x.h;
+      const image = raw.getContext("2d")!.createImageData(x.w, x.h);
+      image.data.set(x.rgba);
+      raw.getContext("2d")!.putImageData(image, 0, 0);
+      const ox = (n % 2) * cell;
+      const oy = n < 2 ? 0 : rowH[0]!;
+      ctx.drawImage(raw, ox, oy, x.dw, x.dh);
+      ctx.fillStyle = "#fff";
+      ctx.font = `${label - 4}px sans-serif`;
+      ctx.fillText(x.caption, ox + 6, oy + label - 6);
+    });
+    const modeName: Record<string, [string, string]> = {
+      plain: ["原画", "Original"], laa: [`低吸収域（${th.operator} ${th.hu} HU）`, `LAA (${th.operator} ${th.hu} HU)`],
+      fusion: ["密度フュージョン（−1000〜−700 HU）", "Density fusion (-1000 to -700 HU)"], gas: ["Gas Fraction（1.00〜0.70、単位なし）", "Gas Fraction (1.00 to 0.70, unitless)"],
+      outline: ["肺の輪郭", "Lung outline"],
+    };
+    const y = canvas.height - 50;
+    ctx.fillStyle = "#fff";
+    ctx.font = `${label - 2}px sans-serif`;
+    ctx.fillText(t(...modeName[mode]!), 8, y);
+    if (mode === "fusion" || mode === "gas") {
+      // 左から右へ: 密度フュージョンは −1000 → −700 HU、Gas Fraction は 1.00 → 0.70
+      const list = mode === "fusion" ? FUSION_STOPS : [...GAS_STOPS].reverse();
+      const first = list[0]![0];
+      const span = list[list.length - 1]![0] - first;
+      const stops = list.map(([x, c]) => [(x - first) / span, c] as const);
+      const grad = ctx.createLinearGradient(8, 0, 308, 0);
+      for (const [pos, c] of stops) grad.addColorStop(pos, `rgb(${c.map(Math.round).join(",")})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(8, y + 8, 300, 10);
+    }
+    ctx.fillStyle = "#fff";
+    ctx.fillText(t("研究用。診断には使いません。MIP は肺のマスクの内側だけを投影しています。", "Research use only. MIPs project the lung mask interior only."), 8, canvas.height - 8);
+    return canvas;
+  }
+
+  async saveFusionFigure(t: Tr, mode: ViewMode, alpha: number, k: number): Promise<SaveFileResult> {
+    const canvas = await this.renderFusionFigure(t, mode, alpha, k);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Refusal("png-failed");
+    return this.host.file.saveAs({ defaultName: "lung-density-fusion.png", bytes: new Uint8Array(await blob.arrayBuffer()), filters: [{ name: "PNG", extensions: ["png"] }] });
   }
 
   async previousRecords(): Promise<SavedRecord[]> {

@@ -3,9 +3,8 @@
  * 図は `data:` と埋め込みの SVG だけで作る。患者の情報はここで初めて他の結果と合わせる。
  */
 import { flagText, type Tr, warningText } from "../ui/text";
-import type { PatientInfo } from "./patient";
+import { type PatientInfo, sexLabel } from "./patient";
 import { REGION_NAMES, type Report, thresholdText } from "./report";
-import { SCORE_SITES, totalScore } from "./visualScore";
 import type { LevelName } from "../host/session";
 
 export interface ReportDocument {
@@ -29,13 +28,6 @@ const num = (v: number | null | undefined, d = 1): string =>
 const LEVEL_NAMES: Record<LevelName, [string, string]> = {
   upper: ["上肺野", "Upper"], middle: ["中肺野", "Middle"], lower: ["下肺野", "Lower"],
 };
-
-const SITE_NAMES: Record<string, [string, string]> = {
-  "right-upper": ["右 上", "R upper"], "right-middle": ["右 中", "R middle"], "right-lower": ["右 下", "R lower"],
-  "left-upper": ["左 上", "L upper"], "left-middle": ["左 中", "L middle"], "left-lower": ["左 下", "L lower"],
-};
-
-const SEX: Record<string, [string, string]> = { M: ["男性", "Male"], F: ["女性", "Female"], O: ["その他", "Other"] };
 
 function table(head: string[], rows: string[][], cls = "num"): string {
   const tr = (cells: string[], tag: string) => `<tr>${cells.map((c) => `<${tag}>${esc(c)}</${tag}>`).join("")}</tr>`;
@@ -65,13 +57,13 @@ export function reportHtml(t: Tr, d: ReportDocument): string {
   const lang = t("ja", "en");
   const pairs = (items: [string, string | null][]) =>
     `<table class="kv">${items.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v ?? none)}</td></tr>`).join("")}</table>`;
-  const sex = p.sex ? (SEX[p.sex] ? t(...SEX[p.sex]!) : p.sex) : null;
+  const sex = p.sex ? sexLabel(t, p.sex) : null;
   const c = r.conditions;
   const unit = (v: number | null, u: string) => (v === null ? null : `${v} ${u}`);
   const warnings = [...r.warnings.map((w) => warningText(t, w)), ...d.flags.map((f) => flagText(t, f))];
   const regions = r.density.regions.map((x) => [
     t(REGION_NAMES[x.id]?.ja ?? x.id, REGION_NAMES[x.id]?.en ?? x.id),
-    num(x.volumeMl, 0), num(x.laaVolumeMl, 0), num(x.laaPercent), String(x.perc15), String(x.perc1), num(x.meanHu, 0),
+    num(x.volumeMl, 0), num(x.laaVolumeMl, 0), num(x.laaPercent), String(x.perc15), String(x.perc1), num(x.meanHu, 0), num(x.gasFraction, 3),
   ]);
   const images = r.levels.map((l) => {
     const url = d.levelImages[l.level];
@@ -82,7 +74,6 @@ export function reportHtml(t: Tr, d: ReportDocument): string {
     `${t(...LEVEL_NAMES[l.level])} ${{ right: t("右", "right"), left: t("左", "left"), total: t("計", "total") }[side]}`,
     num(l[side].lungAreaCm2), num(l[side].laaAreaCm2), num(l[side].laaPercent),
   ]));
-  const total = totalScore(r.scores);
   const prov = r.provenance;
   const method = {
     "lobes-ai": t("AI による肺葉の分割", "AI lobe segmentation"),
@@ -128,15 +119,13 @@ ${pairs([
   ])}
 ${warnings.length ? `<ul>${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
 <h2>${esc(t("結果", "Results"))}（${esc(t("低吸収域", "LAA"))} ${esc(thresholdText(r.density.threshold))}）</h2>
-${table([t("領域", "Region"), t("容積 mL", "Volume mL"), t("低吸収域 mL", "LAA mL"), t("低吸収域 %", "LAA %"), "Perc15 HU", "Perc1 HU", t("平均 HU", "Mean HU")], regions)}
+${table([t("領域", "Region"), t("容積 mL", "Volume mL"), t("低吸収域 mL", "LAA mL"), t("低吸収域 %", "LAA %"), "Perc15 HU", "Perc1 HU", t("平均 HU", "Mean HU"), t("Gas Fraction 平均", "Mean Gas Fraction")], regions)}
 <h2>${esc(t("CT 値の分布（全肺）", "HU histogram (both lungs)"))}</h2>
 ${histogramSvg(r)}
 <h2>${esc(t("3 断面", "Three levels"))}</h2>
 ${r.levels.length
     ? `<div class="figures">${images}</div>${table([t("断面・側", "Level / side"), t("肺の面積 cm²", "Lung cm²"), t("低吸収域 cm²", "LAA cm²"), t("低吸収域 %", "LAA %")], levelRows)}`
     : `<p>${esc(t("断面は指定されていません。", "No level was chosen."))}</p>`}
-${total === null ? "" : `<h2>${esc(t("視覚スコア（読影者の入力）", "Visual score (reader input)"))}</h2>
-${table([...SCORE_SITES.map((s) => t(...SITE_NAMES[s]!)), t("合計 / 24", "Total / 24")], [[...SCORE_SITES.map((s) => String(r.scores[s])), String(total)]], "")}`}
 ${d.findings.trim() ? `<h2>${esc(t("所見", "Findings"))}</h2><div class="text">${esc(d.findings.trim())}</div>` : ""}
 <h2>${esc(t("方法", "Method"))}</h2>
 ${pairs([
@@ -144,6 +133,7 @@ ${pairs([
     [t("目視確認", "Visually confirmed"), prov.visuallyConfirmed ? t("済み", "yes") : t("していない", "no")],
     [t("低吸収域のしきい値", "LAA threshold"), thresholdText(r.density.threshold)],
     [t("パーセンタイル", "Percentile"), t("整数の CT 値に対する最近順位法", "nearest rank on integer HU")],
+    ["Gas Fraction", t("肺のボクセルの CT 値 ÷ (−1000) の平均（単位なし）", "mean of voxel HU ÷ (−1000) over the lung (unitless)")],
     [t("ボクセル", "Voxel"), `${prov.voxelMm.map((v) => v.toFixed(3)).join(" × ")} mm`],
     [t("気管内の空気", "Tracheal air"), r.tracheaAir ? `${num(r.tracheaAir.meanHu)} HU（SD ${num(r.tracheaAir.sdHu)}）` : t("測定していない", "not measured")],
     [t("プラグイン", "Plugin"), `vis-lung-density ${prov.pluginVersion}`],
