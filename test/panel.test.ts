@@ -6,13 +6,18 @@ import { forgetStates } from "../src/host/session";
 import { activate } from "../src/ui";
 import { phantom, type PhantomOptions } from "./phantom";
 
-HTMLCanvasElement.prototype.getContext = (() => ({
-  fillRect: () => {},
-  fillText: () => {},
-  drawImage: () => {},
-  putImageData: () => {},
-  createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
-})) as never;
+/** 描いた画素を要素に残す（モードやスライスで画像が変わったかを見る）。 */
+HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement) {
+  const canvas = this as HTMLCanvasElement & { __pixels?: Uint8ClampedArray };
+  return {
+    fillRect: () => {},
+    fillText: () => {},
+    drawImage: () => {},
+    putImageData: (img: { data: Uint8ClampedArray }) => void (canvas.__pixels = img.data.slice()),
+    createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    createLinearGradient: () => ({ addColorStop: () => {} }),
+  };
+} as never;
 HTMLCanvasElement.prototype.toBlob = function (done: BlobCallback) {
   done({ arrayBuffer: async () => new ArrayBuffer(8) } as Blob);
 };
@@ -67,6 +72,8 @@ function fakeHost(o: PhantomOptions & { modality?: string; env?: object } = {}) 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.querySelector<T>(`[data-testid="${id}"]`);
 const click = (id: string) => $<HTMLButtonElement>(id)!.click();
 const status = () => $("ld-status")!.textContent!;
+const pixels = (id: string) => ($(id) as HTMLCanvasElement & { __pixels?: Uint8ClampedArray }).__pixels!;
+const same = (a: Uint8ClampedArray, b: Uint8ClampedArray) => a.length === b.length && a.every((v, i) => v === b[i]);
 const done = () => vi.waitFor(() => expect($("ld-progress")!.style.display).toBe("none"), { timeout: 20000, interval: 20 });
 
 beforeEach(() => {
@@ -85,9 +92,9 @@ describe("画面", () => {
     click("ld-run");
     await done();
     expect($("ld-results")!.textContent).toContain("全肺");
+    expect($("ld-results")!.textContent).toContain("Gas Fraction");
     expect($("ld-confirm-state")!.textContent).toContain("目視未確認");
 
-    click("ld-tab-levels");
     await vi.waitFor(() => expect($("ld-levels")!.textContent).toContain("中（気管分岐部）"));
     click("ld-set-upper");
     await done();
@@ -95,7 +102,6 @@ describe("画面", () => {
     // タイルのスライス 76（0 始まり）→ 画像番号 77
     expect($("ld-levels")!.querySelectorAll("tr")[1]!.children[1]!.textContent).toBe("77");
 
-    click("ld-tab-output");
     for (const [id, key] of [["ld-out-show", "show"], ["ld-out-seg-lung", "seg"], ["ld-out-sr", "sr"], ["ld-out-csv", "saveAs"]] as const) {
       click(id);
       await done();
@@ -104,6 +110,10 @@ describe("画面", () => {
     click("ld-out-png");
     await done();
     expect(calls.saveAs).toHaveLength(2);
+    click("ld-out-fusion-png");
+    await done();
+    expect(calls.saveAs).toHaveLength(3);
+    expect(calls.saveAs!.at(-1)).toMatchObject({ defaultName: "lung-density-fusion.png" });
 
     click("ld-tab-compare");
     click("ld-save-record");
@@ -111,6 +121,54 @@ describe("画面", () => {
     expect(JSON.parse(store()!).records).toHaveLength(1);
     expect(store()).not.toContain("SECRET");
     expect(status()).toContain("記録しました");
+  });
+
+  it("既定のまま開くと 3 列と患者情報のバーが出る（患者情報は画面だけで、記録には残さない）", async () => {
+    const { host } = fakeHost();
+    activate(host);
+    await vi.waitFor(() => expect($("ld-patient")!.textContent).toContain("SECRET NAME"));
+    expect($("ld-patient")!.textContent).toContain("記載なし"); // ID などはタグに無い
+    expect($("ld-conditions")!.textContent).toContain("2026-12-01"); // 撮影条件に検査日
+    expect($("ld-run")).not.toBeNull(); // ① 抽出（中央）
+    expect($("ld-threshold")).not.toBeNull(); // 設定（左）
+    expect($("ld-tab-results")).not.toBeNull();
+    expect($("ld-out-csv")).toBeNull(); // 解析前は出力が出ない
+    expect($("ld-status")!.textContent).not.toContain("SECRET");
+  });
+
+  it("結果: 4 つの表示モードで画像が変わり、MIP が 3 枚、Ax のスライスを選んで 3 断面にできる", { timeout: 60000 }, async () => {
+    const { host } = fakeHost();
+    activate(host);
+    $<HTMLInputElement>("ld-mode-classic")!.click();
+    // ファントムの肺は −850 HU なので、しきい値を −800 にして低吸収域に色が付くようにする
+    const hu = $<HTMLInputElement>("ld-threshold")!;
+    hu.value = "-800";
+    hu.dispatchEvent(new Event("change"));
+    click("ld-run");
+    await done();
+    const axByMode: Record<string, Uint8ClampedArray> = {};
+    for (const m of ["plain", "laa", "fusion", "gas"]) {
+      click(`ld-view-mode-${m}`);
+      expect($(`ld-view-mode-${m}`)!.getAttribute("aria-pressed")).toBe("true");
+      axByMode[m] = pixels("ld-ax");
+      for (const id of ["ld-mip-cor", "ld-mip-sag-r", "ld-mip-sag-l"]) expect(pixels(id).some((v, i) => i % 4 !== 3 && v > 0), `${m} ${id}`).toBe(true);
+    }
+    const ms = Object.keys(axByMode);
+    for (let a = 0; a < ms.length; a++) for (let b = a + 1; b < ms.length; b++) expect(same(axByMode[ms[a]!]!, axByMode[ms[b]!]!), `${ms[a]} vs ${ms[b]}`).toBe(false);
+    expect($("ld-legend")!.textContent).toContain("0.70");
+
+    const slider = $<HTMLInputElement>("ld-ax-slice")!;
+    const before = pixels("ld-ax");
+    const initial = slider.value;
+    slider.value = String(Number(initial) + 6);
+    slider.dispatchEvent(new Event("input"));
+    expect($("ld-ax-label")!.textContent).toBe(`${Number(initial) + 6} / 120`);
+    expect(same(before, pixels("ld-ax"))).toBe(false);
+
+    click("ld-level-use-ax-upper");
+    await vi.waitFor(() => expect($("ld-levels")!.querySelectorAll("tr")).toHaveLength(3));
+    const rows = Array.from($("ld-levels")!.querySelectorAll("tr")).slice(1).map((r) => [r.children[0]!.textContent, r.children[1]!.textContent]);
+    expect(rows.find((r) => r[0]!.startsWith("上"))![1]).toBe(String(Number(initial) + 6));
   });
 
   it("CT でなければ理由を出して止める", async () => {
@@ -164,7 +222,6 @@ describe("AI ツール", () => {
     $<HTMLInputElement>("ld-mode-classic")!.click();
     click("ld-run");
     await done();
-    click("ld-tab-output");
     $<HTMLTextAreaElement>("ld-report-findings")!.value = "所見の文";
     $<HTMLTextAreaElement>("ld-report-findings")!.dispatchEvent(new Event("input"));
     click("ld-out-pdf");
@@ -187,7 +244,6 @@ describe("AI ツール", () => {
     $<HTMLInputElement>("ld-mode-classic")!.click();
     click("ld-run");
     await done();
-    click("ld-tab-output");
     expect($<HTMLButtonElement>("ld-out-dicom-pdf")!.disabled).toBe(true);
     expect($("ld-no-dicom-pdf")).not.toBeNull();
     (host as unknown as { getTargets: () => unknown[] }).getTargets = () => [{ ...target, studyUid: "9.9" }];

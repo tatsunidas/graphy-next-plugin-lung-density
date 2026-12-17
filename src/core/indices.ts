@@ -4,6 +4,7 @@
  *   既定の −950 HU と "<" は病理との対応の報告（Gevenois ら, Am J Respir Crit Care Med 1995;152:653 / 1996;154:187）。
  * - PercN = 肺のボクセルの N% がその値以下になる最小の CT 値（nearest-rank・補間なし。値は整数 HU に丸める）。
  * - 平均肺密度は丸める前の値の平均。体積はボクセル数 × ボクセル体積。
+ * - Gas Fraction = ボクセルの CT 値 ÷ (−1000)（単位なし。0 未満・1 超も丸めない）。領域の値はその平均。
  * 正常・異常の判定はしない。
  */
 import { type Grid, voxelVolumeMm3, world } from "./grid";
@@ -32,6 +33,8 @@ export interface RegionStats {
   perc15: number;
   perc1: number;
   meanHu: number;
+  /** Gas Fraction の平均 = 肺のボクセルの CT 値 ÷ (−1000) の平均（単位なし。平均 HU ÷ (−1000) と同じ値）。 */
+  gasFraction: number;
 }
 
 export interface DensityResult {
@@ -139,6 +142,7 @@ export function computeDensity(
         perc15: percentile(h, n, 15),
         perc1: percentile(h, n, 1),
         meanHu: total / n,
+        gasFraction: total / n / -1000,
       },
     };
   };

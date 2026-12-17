@@ -9,7 +9,6 @@ import { L, LABEL_NAMES } from "../src/core/labels";
 import { renderSlice } from "../src/core/render";
 import { mismatches, srGroups, toCsv, toRecord, upsertRecord, type Report } from "../src/core/report";
 import { carinaSlice, tracheaAir } from "../src/core/tracheaAir";
-import { totalScore } from "../src/core/visualScore";
 import { guessRole } from "../src/host/session";
 import { extractLungs } from "../src/core/classic";
 import { phantom, TRACHEA_AIR } from "./phantom";
@@ -83,7 +82,6 @@ function sample(): Report & { data: Float32Array; labels: Uint8Array } {
     warnings: [],
     tracheaAir: tracheaAir(p.data, r.labels, p.grid),
     levels: [],
-    scores: {},
   };
 }
 
@@ -123,11 +121,15 @@ describe("出力", () => {
     expect(csv).not.toMatch(/patient/i);
   });
 
-  it("視覚スコアは 6 部位そろわないと合計しない", () => {
-    expect(totalScore({ "right-upper": 4 })).toBeNull();
-    const all = { "right-upper": 1, "right-middle": 2, "right-lower": 3, "left-upper": 4, "left-middle": 0, "left-lower": 1 };
-    expect(totalScore(all)).toBe(11);
-    expect(srGroups({ ...sample(), scores: all }, "1.2").at(-1)!.measurements![0]!.value).toBe(11);
+  it("視覚スコアは出さず、Gas Fraction の平均（= 平均 HU ÷ −1000）を CSV に出す", () => {
+    const r = sample();
+    const csv = toCsv(r);
+    expect(csv).not.toMatch(/visual (emphysema|score)|visual_score/i);
+    expect(csv).toContain("gas_fraction");
+    expect(JSON.stringify(srGroups(r, "1.2"))).not.toMatch(/visual/i);
+    const all = r.density.regions[0]!;
+    expect(all.gasFraction).toBeCloseTo(-all.meanHu / 1000, 12);
+    expect(csv.split("\r\n")[1]!.split(",").at(-1)).toBe(all.gasFraction.toFixed(4));
   });
 
   it("条件の違う記録は比べられないと示す", () => {
