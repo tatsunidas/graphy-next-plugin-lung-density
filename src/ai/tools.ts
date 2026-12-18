@@ -26,6 +26,7 @@ function summary(session: Session, d: DensityResult) {
     visuallyConfirmed: s.confirmed,
     warnings: s.conditionsRead ? warnings(s.conditions) : ["conditions-not-read"],
     flags: s.flags,
+    zones: d.zones ? { source: d.zones.source, upperMiddleZmm: round(d.zones.upperMidMm, 1), middleLowerZmm: round(d.zones.midLowerMm, 1) } : null,
     columns: ["region", "laaPercent", "perc15HU", "volumeMl", "meanHU", "gasFraction"],
     rows: d.regions.map((r) => [r.id, round(r.laaPercent), r.perc15, Math.round(r.volumeMl), Math.round(r.meanHu), round(r.gasFraction, 3)]),
   };

@@ -7,17 +7,15 @@ import { type PatientInfo, sexLabel } from "./patient";
 import { REFERENCES, REFERENCE_THRESHOLD_HU, position } from "./references";
 import { REGION_NAMES, type Report, thresholdText } from "./report";
 import { GAS_STOPS } from "./render";
-import type { LevelName } from "../host/session";
+import type { Plane } from "./planes";
 
 export interface ReportDocument {
   report: Report;
   patient: PatientInfo;
   /** 抽出の注意（`touches-fov-edge` など）。 */
   flags: string[];
-  /** 指定した断面の画像（PNG の data URL）。 */
-  levelImages: Partial<Record<LevelName, string>>;
-  /** MIP のフュージョン（PNG の data URL）。LAA と Gas Fraction の、冠状断・右矢状断・左矢状断。 */
-  mipImages?: Partial<Record<"laa" | "gas", Partial<Record<"cor" | "sagR" | "sagL", string>>>>;
+  /** MPR のフュージョン（PNG の data URL）。LAA と Gas Fraction の、横断・冠状断・矢状断（図は同じ位置の断面）。 */
+  planeImages?: Partial<Record<"laa" | "gas", Partial<Record<Plane, string>>>>;
   findings: string;
   author: string;
   createdAt: string;
@@ -28,10 +26,6 @@ export const esc = (s: string): string =>
 
 const num = (v: number | null | undefined, d = 1): string =>
   v === null || v === undefined || !Number.isFinite(v) ? "—" : v.toFixed(d).replace(/^-(?=[0.]+$)/, "");
-
-const LEVEL_NAMES: Record<LevelName, [string, string]> = {
-  upper: ["上肺野", "Upper"], middle: ["中肺野", "Middle"], lower: ["下肺野", "Lower"],
-};
 
 function table(head: string[], rows: string[][], cls = "num"): string {
   const tr = (cells: string[], tag: string) => `<tr>${cells.map((c) => `<${tag}>${esc(c)}</${tag}>`).join("")}</tr>`;
@@ -62,17 +56,17 @@ function gasLegendSvg(): string {
 }
 
 
-function mipSection(t: Tr, d: ReportDocument): string {
-  const m = d.mipImages;
+function planeSection(t: Tr, d: ReportDocument): string {
+  const m = d.planeImages;
   if (!m) return "";
-  const names = { cor: t("冠状断（両肺）", "Coronal (both lungs)"), sagR: t("右肺 矢状断", "Right lung sagittal"), sagL: t("左肺 矢状断", "Left lung sagittal") };
-  const row = (kind: "laa" | "gas") => `<div class="mips">${(["cor", "sagR", "sagL"] as const).map((k) => {
+  const names: Record<Plane, string> = { ax: t("横断（Ax）", "Axial"), cor: t("冠状断（Cor）", "Coronal"), sag: t("矢状断（Sag）", "Sagittal") };
+  const row = (kind: "laa" | "gas") => `<div class="mips">${(["ax", "cor", "sag"] as const).map((k) => {
     const url = m[kind]?.[k];
     return url ? `<figure><img src="${esc(url)}" alt=""><figcaption>${esc(names[k])}</figcaption></figure>` : "";
   }).join("")}</div>`;
-  return `<h2>${esc(t("フュージョン MIP", "Fusion MIPs"))}</h2>
-<p class="note">${esc(t("肺の内側のボクセルだけを投影した MIP。下地の濃淡は線上の最大の CT 値、色は線上の最小の CT 値。体積の割合ではない。黄色は「その線上に −950 HU 未満のボクセルが 1 つでもある」ことを示すので、線が長いほど黄色になりやすく、低吸収域の割合（%）とは比べられない。冠状断は頭が上・患者の右が画像の左、矢状断は頭が上・前が画像の左。",
-    "MIPs of the voxels inside the lungs. Grey level: maximum HU along the ray; colour: minimum HU along the ray. Not a volume fraction. Yellow means at least one voxel along the ray is below −950 HU, so longer rays turn yellow more easily; it is not comparable to LAA %. Coronal: head up, patient right on image left. Sagittal: head up, anterior on image left."))}</p>
+  return `<h2>${esc(t("フュージョン画像（MPR）", "Fusion images (MPR)"))}</h2>
+<p class="note">${esc(t("3 つの面は同じ位置を通る断面で、肺のマスクの内側だけに色を付けた。肺野（上・中・下）の境界は点線。",
+    "The three planes pass through the same point; colour is applied only inside the lung mask. Dotted lines are the zone (upper / middle / lower) boundaries."))}</p>
 <h3>${esc(t(`低吸収域（${thresholdText(d.report.density.threshold)} を黄色）`, `Low-attenuation (${thresholdText(d.report.density.threshold)} in yellow)`))}</h3>${row("laa")}
 <h3>Gas Fraction</h3>${gasLegendSvg()}${row("gas")}`;
 }
@@ -96,6 +90,14 @@ function referenceSection(t: Tr, r: Report): string {
   return head + table([t("領域", "Region"), t("本検査の LAA-950 %", "This study LAA-950 %"), t("参照値", "Reference"), t("位置づけ", "Position")], rows, "plain") + basis + notes;
 }
 
+function zonesJa(t: Tr, z: Report["density"]["zones"]): string {
+  if (!z) return t("定義なし（肺が無い）", "not defined (no lung)");
+  const how = z.source === "manual"
+    ? t("利用者が指定", "set manually")
+    : t("両肺の上端〜下端の高さの 3 等分（既定。容積の 3 等分ではない。文献の上・中・下肺野＝気管分岐部・下肺静脈とは別の定義）", "equal thirds of the craniocaudal extent of both lungs (default; not volume thirds; different from the literature zones defined by the carina and inferior pulmonary veins)");
+  return `${how}。${t("上/中の境", "upper/middle")} z=${z.upperMidMm.toFixed(1)} mm、${t("中/下の境", "middle/lower")} z=${z.midLowerMm.toFixed(1)} mm`;
+}
+
 export function reportHtml(t: Tr, d: ReportDocument): string {
   const r = d.report;
   const p = d.patient;
@@ -111,15 +113,6 @@ export function reportHtml(t: Tr, d: ReportDocument): string {
     t(REGION_NAMES[x.id]?.ja ?? x.id, REGION_NAMES[x.id]?.en ?? x.id),
     num(x.volumeMl, 0), num(x.laaVolumeMl, 0), num(x.laaPercent), String(x.perc15), String(x.perc1), num(x.meanHu, 0), num(x.gasFraction, 3),
   ]);
-  const images = r.levels.map((l) => {
-    const url = d.levelImages[l.level];
-    const caption = `${t(...LEVEL_NAMES[l.level])}（${t(`${l.sliceNumber} 枚目`, `slice ${l.sliceNumber}`)}）`;
-    return url ? `<figure><img src="${esc(url)}" alt=""><figcaption>${esc(caption)}</figcaption></figure>` : "";
-  }).join("");
-  const levelRows = r.levels.flatMap((l) => (["right", "left", "total"] as const).map((side) => [
-    `${t(...LEVEL_NAMES[l.level])} ${{ right: t("右", "right"), left: t("左", "left"), total: t("計", "total") }[side]}`,
-    num(l[side].lungAreaCm2), num(l[side].laaAreaCm2), num(l[side].laaPercent),
-  ]));
   const prov = r.provenance;
   const method = {
     "lobes-ai": t("AI による肺葉の分割", "AI lobe segmentation"),
@@ -179,11 +172,7 @@ ${(() => {
     return one(t("全肺", "Both lungs"), r.density.histogram) + one(t("右肺", "Right lung"), hs?.right) + one(t("左肺", "Left lung"), hs?.left) +
       `<p class="note">${esc(t("縦軸は各グラフの最大で揃えた相対値（グラフどうしの高さは比べられない）。横軸は共通。赤線はしきい値。", "Vertical axis is relative to each plot's own maximum (heights are not comparable between plots). Horizontal axis is shared. Red line: threshold."))}</p>`;
   })()}
-<h2>${esc(t("3 断面", "Three levels"))}</h2>
-${r.levels.length
-    ? `<div class="figures">${images}</div>${table([t("断面・側", "Level / side"), t("肺の面積 cm²", "Lung cm²"), t("低吸収域 cm²", "LAA cm²"), t("低吸収域 %", "LAA %")], levelRows)}`
-    : `<p>${esc(t("断面は指定されていません。", "No level was chosen."))}</p>`}
-${mipSection(t, d)}
+${planeSection(t, d)}
 ${referenceSection(t, r)}
 ${d.findings.trim() ? `<h2>${esc(t("所見", "Findings"))}</h2><div class="text">${esc(d.findings.trim())}</div>` : ""}
 <h2>${esc(t("方法", "Method"))}</h2>
@@ -191,6 +180,7 @@ ${pairs([
     [t("肺野の抽出", "Segmentation"), `${method}（${prov.methodDetail}）`],
     [t("目視確認", "Visually confirmed"), prov.visuallyConfirmed ? t("済み", "yes") : t("していない", "no")],
     [t("低吸収域のしきい値", "LAA threshold"), thresholdText(r.density.threshold)],
+    [t("肺野（上・中・下）", "Zones (upper / middle / lower)"), zonesJa(t, r.density.zones)],
     [t("パーセンタイル", "Percentile"), t("整数の CT 値に対する最近順位法", "nearest rank on integer HU")],
     ["Gas Fraction", t("肺のボクセルの CT 値 ÷ (−1000) の平均（単位なし）", "mean of voxel HU ÷ (−1000) over the lung (unitless)")],
     [t("ボクセル", "Voxel"), `${prov.voxelMm.map((v) => v.toFixed(3)).join(" × ")} mm`],

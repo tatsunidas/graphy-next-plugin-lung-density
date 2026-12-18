@@ -1,8 +1,9 @@
 /** 結果の記録と、CSV・SR・前回比較。患者の名前・ID は含めない（印刷用のレポートは reportHtml.ts）。 */
 import type { SrMeasurementGroup } from "../../graphy-plugin";
 import type { Conditions, Warning } from "./conditions";
-import type { DensityResult, RegionStats, SliceSide, Threshold } from "./indices";
+import type { DensityResult, RegionStats, Threshold } from "./indices";
 import type { TracheaAir } from "./tracheaAir";
+import type { ZoneBoundaries } from "./zones";
 
 export type Method = "lobes-ai" | "lobes-orch" | "classic" | "imported";
 
@@ -15,21 +16,12 @@ export interface Provenance {
   voxelMm: [number, number, number];
 }
 
-export interface LevelRow {
-  level: "upper" | "middle" | "lower";
-  sliceNumber: number;
-  right: SliceSide;
-  left: SliceSide;
-  total: SliceSide;
-}
-
 export interface Report {
   density: DensityResult;
   provenance: Provenance;
   conditions: Conditions;
   warnings: Warning[];
   tracheaAir: TracheaAir | null;
-  levels: LevelRow[];
 }
 
 export const REGION_NAMES: Record<string, { ja: string; en: string }> = {
@@ -60,18 +52,17 @@ export function conditionsText(c: Conditions): string {
     `kVp=${u(c.kvp)}; CTDIvol=${u(c.ctdiVolMgy, " mGy")}; contrast=${c.contrastAgent ?? "not recorded"}`;
 }
 
+/** 肺野の境界の説明（英語。CSV と SR に書く）。 */
+export function zonesText(z: ZoneBoundaries | null): string {
+  if (!z) return "not defined (no lung)";
+  const how = z.source === "manual" ? "set manually" : "equal thirds of the craniocaudal extent of both lungs (default)";
+  return `${how}; upper/middle boundary z=${z.upperMidMm.toFixed(1)} mm, middle/lower boundary z=${z.midLowerMm.toFixed(1)} mm (LPS z)`;
+}
+
 export function toCsv(r: Report): string {
   const lines = [["region", "voxels", "volume_mL", "laa_volume_mL", "laa_percent", "perc15_HU", "perc1_HU", "mean_HU", "gas_fraction"].join(",")];
   for (const x of r.density.regions) {
     lines.push([q(REGION_NAMES[x.id]?.en ?? x.id), x.voxels, f(x.volumeMl, 1), f(x.laaVolumeMl, 1), f(x.laaPercent), x.perc15, x.perc1, f(x.meanHu, 1), f(x.gasFraction, 4)].join(","));
-  }
-  if (r.levels.length) {
-    lines.push("", ["level", "slice", "side", "lung_area_cm2", "laa_area_cm2", "laa_percent"].join(","));
-    for (const l of r.levels) {
-      for (const side of ["right", "left", "total"] as const) {
-        lines.push([l.level, l.sliceNumber, side, f(l[side].lungAreaCm2), f(l[side].laaAreaCm2), f(l[side].laaPercent)].join(","));
-      }
-    }
   }
   const p = r.provenance;
   lines.push(
@@ -81,6 +72,7 @@ export function toCsv(r: Report): string {
     `# percentile: nearest-rank on integer HU`,
     `# gas_fraction: mean of voxel HU / -1000 over the lung (unitless)`,
     `# segmentation: ${p.method} (${p.methodDetail}); visually confirmed: ${p.visuallyConfirmed ? "yes" : "no"}`,
+    `# zones: ${zonesText(r.density.zones)}`,
     `# voxel_mm: ${p.voxelMm.map((v) => v.toFixed(3)).join(" x ")}`,
     `# acquisition: ${conditionsText(r.conditions)}`,
     `# warnings: ${r.warnings.join(" ") || "none"}`,
@@ -104,15 +96,6 @@ export function srGroups(r: Report, seriesUid: string): SrMeasurementGroup[] {
       { type: "meanValue", value: x.meanHu, unit: HU_UCUM },
     ],
   }));
-  for (const l of r.levels) {
-    const measurements = (["total", "right", "left"] as const).flatMap((side) => {
-      const v = l[side].laaPercent;
-      return v === null ? [] : [{ type: "percent" as const, name: `${name} ${side}`, value: v }];
-    });
-    if (measurements.length) {
-      groups.push({ trackingId: `level ${l.level}`, findingText: `${l.level} level, slice ${l.sliceNumber}`, seriesInstanceUid: seriesUid, measurements });
-    }
-  }
   return groups;
 }
 
@@ -123,6 +106,7 @@ export function srFindings(r: Report, reader = ""): { label: string; text: strin
   return [
     { label: "Percentile density", text: perc },
     { label: "Segmentation", text: `${p.method} (${p.methodDetail}); visually confirmed: ${p.visuallyConfirmed ? "yes" : "no"}` },
+    { label: "Zones", text: zonesText(r.density.zones) },
     { label: "Acquisition", text: conditionsText(r.conditions) },
     { label: "Note", text: `vis-lung-density ${p.pluginVersion}. Research use only; not for diagnosis.` },
     ...(reader.trim() ? [{ label: "Reader findings", text: reader.trim() }] : []),
@@ -141,6 +125,8 @@ export interface SavedRecord {
   pluginVersion: string;
   conditions: Conditions;
   regions: Pick<RegionStats, "id" | "laaPercent" | "perc15" | "volumeMl">[];
+  /** 肺野の境界の決め方。古い記録には無い（定義が分からない）。 */
+  zoneSource?: ZoneBoundaries["source"];
 }
 
 export function toRecord(r: Report, studyDate: string | null, seriesUid: string, savedAt: string): SavedRecord {
@@ -154,6 +140,7 @@ export function toRecord(r: Report, studyDate: string | null, seriesUid: string,
     pluginVersion: r.provenance.pluginVersion,
     conditions: r.conditions,
     regions: r.density.regions.map(({ id, laaPercent, perc15, volumeMl }) => ({ id, laaPercent, perc15, volumeMl })),
+    ...(r.density.zones ? { zoneSource: r.density.zones.source } : {}),
   };
 }
 
@@ -175,6 +162,7 @@ export function mismatches(a: SavedRecord, b: SavedRecord): string[] {
     ["threshold", thresholdText(a.threshold), thresholdText(b.threshold)],
     ["segmentation", a.method, b.method],
     ["plugin version", a.pluginVersion, b.pluginVersion],
+    ["zone definition", a.zoneSource ?? null, b.zoneSource ?? null],
     ["manufacturer", a.conditions.manufacturer, b.conditions.manufacturer],
     ["model", a.conditions.model, b.conditions.model],
     ["kernel", a.conditions.kernel, b.conditions.kernel],
