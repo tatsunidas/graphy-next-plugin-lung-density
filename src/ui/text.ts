@@ -63,12 +63,21 @@ export function refusalText(t: Tr, code: string, detail: string): string {
   };
   const computeCodes: Record<string, [string, string]> = {
     "no-endpoint": ["環境設定 ＞ 外部の計算機 で計算機を登録してください。", "Register a compute endpoint in the settings."],
+    "colab-not-configured": ["環境設定 ＞ 外部の計算機 で Colab の設定を確かめてください（計算機が使える状態になっていません）。", "Check the Colab setup in the compute settings; the endpoint is not ready."],
+    "unknown-endpoint": ["指定された計算機が登録にありません。環境設定 ＞ 外部の計算機 を確かめてください。", "The endpoint is not registered. Check the compute settings."],
+    "t4-not-available": ["Colab の GPU（T4）を確保できませんでした。時間をおくか、別の計算機を選んでください。", "A Colab T4 GPU is not available. Try later or choose another endpoint."],
     "colab-signin-required": ["環境設定 ＞ 外部の計算機 で Google にログインしてください。", "Sign in to Google in the compute settings."],
     "local-unavailable": ["この PC の計算機を使えません。環境設定 ＞ 外部の計算機 を確かめてください。", "The local compute endpoint is unavailable."],
     "npz-duplicate-positions": ["同じ位置のスライスが 2 枚以上あります。1 回ぶんの撮影だけのシリーズで試してください。", "Duplicate slice positions."],
     "npz-uneven-spacing": ["スライスの間隔が揃っていません。", "Uneven slice spacing."],
   };
   if (code === "compute-refused" && computeCodes[detail]) return t(...computeCodes[detail]!);
+  // AI オーケストレータ経由の失敗: 計算機の理由（未登録・ログイン要など）はその案内を、それ以外は原因の符号を添える
+  if (code === "orch-failed") {
+    if (computeCodes[detail]) return t(...computeCodes[detail]!);
+    const base = t(...known["orch-failed"]!);
+    return detail ? `${base}（${detail}）` : base;
+  }
   if (known[code]) return t(...known[code]!);
   return detail && detail !== code ? `${code}: ${detail}` : code;
 }
