@@ -4,7 +4,7 @@ import type { Conditions, Warning } from "./conditions";
 import type { DensityResult, RegionStats, SliceSide, Threshold } from "./indices";
 import type { TracheaAir } from "./tracheaAir";
 
-export type Method = "lobes-ai" | "classic" | "imported";
+export type Method = "lobes-ai" | "lobes-orch" | "classic" | "imported";
 
 export interface Provenance {
   pluginVersion: string;

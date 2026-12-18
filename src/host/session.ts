@@ -22,6 +22,18 @@ export const PLUGIN_VERSION = typeof __PLUGIN_VERSION__ === "string" ? __PLUGIN_
 export type Progress = (fraction: number, message: string) => void;
 
 /** 理由つきの失敗。`code` は画面の文言を引く鍵。 */
+export const ORCH_ID = "vis-ai-orchestrator";
+export const ORCH_CAPABILITY = "orchestrator.run";
+
+/** オーケストレータの run_capability の結果（検査済み）。 */
+interface OrchestratorResult {
+  ok?: boolean;
+  error?: string;
+  lobesPresent?: string[];
+  lobesMissing?: string[];
+  provenance?: { pluginId: string; pluginVersion: string; model: string; modelVersion?: string | null; source?: string | null; contract: string };
+}
+
 export class Refusal extends Error {
   constructor(readonly code: string, detail = "") {
     super(detail || code);
@@ -220,6 +232,54 @@ export class Session {
     return null;
   }
 
+  /** AI オーケストレータ（と、その先の提供側）が使えるか。呼び出しの確認は出ない（一覧を見るだけ）。 */
+  async orchestratorAvailable(): Promise<boolean> {
+    const plugins = (this.host as { plugins?: { listServices: (f?: { capability?: string }) => Promise<{ pluginId: string; compatible: boolean }[]> } }).plugins;
+    if (!plugins) return false;
+    try {
+      return (await plugins.listServices({ capability: ORCH_CAPABILITY })).some((l) => l.pluginId === ORCH_ID && l.compatible);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 肺葉を AI オーケストレータ経由で取る。マスクは提供側が ROI マネージャへ出すので、そこから既存の「読み込んだマスク」の経路で解析する。
+   * 失敗は理由つきで止め、別の方法へ黙って切り替えない。画像を送る同意は、実際に送る提供側が出す。
+   */
+  async segmentLobesViaOrchestrator(onProgress: Progress): Promise<void> {
+    if (String(this.target.modality).toUpperCase() !== "CT") throw new Refusal("not-ct");
+    const plugins = (this.host as { plugins?: { callService: (id: string, svc: string, args?: Record<string, unknown>) => Promise<{ ok: boolean; error?: string; message?: string; data?: unknown }> } }).plugins;
+    if (!plugins) throw new Refusal("orch-unavailable");
+    const before = new Set(this.maskSegments().map((m) => m.segmentationId));
+    onProgress(0.05, "orchestrator");
+    const r = await plugins.callService(ORCH_ID, "run_capability", { capability: "segmentation.lung-lobes" });
+    if (!r.ok) throw new Refusal(r.error === "cancelled" ? "cancelled" : "orch-call", r.error ?? "");
+    const d = r.data as OrchestratorResult;
+    if (!d || typeof d !== "object") throw new Refusal("orch-bad-result");
+    if (d.ok === false) {
+      const e = String(d.error ?? "");
+      throw new Refusal(e === "declined" ? "cancelled" : e.startsWith("contract-violation") ? "orch-contract" : e === "no-provider" || e === "provider-not-available" ? "orch-no-provider" : e === "environment-missing" ? "orch-env" : "orch-failed", e);
+    }
+    if (d.ok !== true || !d.provenance || !Array.isArray(d.lobesPresent)) throw new Refusal("orch-bad-result");
+    onProgress(0.6, "mask");
+    // 今回の結果＝呼び出しで増えた分割だけを、名前から役に割り当てる（既存の ROI マネージャのマスクは混ぜない）
+    const roles = new Map<string, number>();
+    for (const m of this.maskSegments()) {
+      if (before.has(m.segmentationId)) continue;
+      const role = guessRole(m.segmentLabel ?? m.label ?? "");
+      if (role) roles.set(`${m.segmentationId}:${m.segmentIndex}`, role);
+    }
+    if (roles.size === 0) throw new Refusal("orch-no-masks");
+    const p = d.provenance;
+    const missing = Array.isArray(d.lobesMissing) ? d.lobesMissing.map(String) : [];
+    await this.importMasks(roles, onProgress, {
+      method: "lobes-orch",
+      detail: `${p.pluginId} ${p.pluginVersion} via ${ORCH_ID}; ${p.model}${p.modelVersion ? ` ${p.modelVersion}` : ""}${p.source ? ` (${p.source})` : ""}; contract ${p.contract}`,
+      flags: ["bronchi-not-excluded", ...(missing.length ? [`lobes-missing:${missing.join(",")}`] : [])],
+    });
+  }
+
   maskSegments(): ViewerSegment[] {
     return this.host.listSegments(this.target.tileId);
   }
@@ -260,7 +320,7 @@ export class Session {
   }
 
   /** ROI マネージャのマスクを肺のラベルにする。roles は「segmentationId:segmentIndex」→ ラベル番号。 */
-  async importMasks(roles: Map<string, number>, onProgress: Progress): Promise<void> {
+  async importMasks(roles: Map<string, number>, onProgress: Progress, as?: { method: Method; detail: string; flags: string[] }): Promise<void> {
     const v = await this.ensureVolume(onProgress);
     const [nx, ny, nz] = v.dims;
     const labels = new Uint8Array(nx * ny * nz);
@@ -285,7 +345,7 @@ export class Session {
       }
     }
     if (!labels.some(isLung)) throw new Refusal("no-lung");
-    this.setLabels(labels, "imported", `masks: ${names.join(", ")}`, []);
+    this.setLabels(labels, as?.method ?? "imported", as?.detail ?? `masks: ${names.join(", ")}`, as?.flags ?? []);
   }
 
   /** 気管の分岐部が分からない抽出では null（領域は各肺の高さの 3 等分に戻る）。 */

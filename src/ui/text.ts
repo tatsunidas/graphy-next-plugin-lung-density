@@ -25,6 +25,38 @@ export function refusalText(t: Tr, code: string, detail: string): string {
     "desktop-only": ["PDF の作成はデスクトップ版だけで使えます。", "PDF output is available in the desktop app only."],
     "pdf-failed": ["PDF を作れませんでした。", "Could not create the PDF."],
     "no-dicom-pdf": ["この版の本体には DICOM-PDF の保存がありません。", "This version of the application cannot save DICOM-PDF."],
+    "orch-unavailable": [
+      "この本体では他のプラグインを呼べません（0.9.0 以降が必要）。本体を更新するか、別の方法を選んでください。",
+      "This application cannot call other plugins (0.9.0 or later is required). Update it or choose another method.",
+    ],
+    "orch-call": [
+      "AI オーケストレータを呼べませんでした。AI オーケストレータが入っているか、プラグインの管理画面で確かめてください。",
+      "Could not call the AI Orchestrator. Check that it is installed in the plugin manager.",
+    ],
+    "orch-no-provider": [
+      "肺葉を分割できる AI モデルのプラグインがありません（MONAI Bundle 0.3.0 以降が必要）。導入してからもう一度実行するか、別の方法を選んでください。",
+      "No AI-model plugin can segment lobes (MONAI Bundle 0.3.0 or later is required). Install it, or choose another method.",
+    ],
+    "orch-env": [
+      "計算機の準備が足りません。画像は送っていません。MONAI Bundle の窓で環境を確認し、案内のコマンドを実行してからもう一度実行してください。",
+      "The compute environment is not ready. No image was sent. Check it in the MONAI Bundle window, run the shown command, and try again.",
+    ],
+    "orch-contract": [
+      "AI モデルのプラグインの結果が、AI オーケストレータの契約に合わないため使いません（補正していません）。プラグインの更新を確かめてください。",
+      "The AI-model plugin's result does not match the orchestrator contract and was not used (nothing was corrected). Check for plugin updates.",
+    ],
+    "orch-failed": [
+      "AI オーケストレータ経由の肺葉の分割に失敗しました。別の方法を選ぶこともできます。",
+      "Lobe segmentation via the AI Orchestrator failed. You can choose another method.",
+    ],
+    "orch-bad-result": [
+      "AI オーケストレータの結果を読めません。プラグインの更新を確かめてください。",
+      "Could not read the AI Orchestrator's result. Check for plugin updates.",
+    ],
+    "orch-no-masks": [
+      "分割の結果のマスクが ROI マネージャに見つかりません。もう一度実行してください。",
+      "The result masks were not found in the ROI manager. Run again.",
+    ],
     busy: ["別の計算が実行中です。", "Another computation is running."],
     cancelled: ["取り消しました。", "Cancelled."],
     "store-conflict": ["記録が別の場所で更新されました。もう一度保存してください。", "The record changed elsewhere. Save again."],
@@ -42,6 +74,10 @@ export function refusalText(t: Tr, code: string, detail: string): string {
 }
 
 export function flagText(t: Tr, flag: string): string {
+  if (flag.startsWith("lobes-missing:")) {
+    const names = flag.slice("lobes-missing:".length);
+    return t(`次の肺葉が AI の結果にありません（無い葉は空として扱い、揃った葉だけで解析しています）: ${names}`, `These lobes were not in the AI result (treated as empty; only the present lobes were analyzed): ${names}`);
+  }
   const m: Record<string, [string, string]> = {
     "touches-first-or-last-slice": ["肺が撮影範囲の端まで続いています（容積と指標は撮影範囲内の値）。", "The lungs reach the first or last slice."],
     "touches-fov-edge": ["肺が画像の左右・前後の端に接しています。", "The lungs touch the edge of the field of view."],

@@ -11,7 +11,7 @@ import { button, COLORS, el, input, note, row, select, table } from "./dom";
 import { flagText, refusalText, stageText, translator, warningText } from "./text";
 
 type Tab = "lungs" | "results" | "compare";
-type Mode = "lobes-ai" | "classic" | "imported";
+type Mode = "lobes-orch" | "lobes-ai" | "classic" | "imported";
 type Mip = "cor" | "sagR" | "sagL";
 
 // 0 に丸まる負の値を「-0.0」にしない
@@ -30,6 +30,8 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
   const t = translator(host.locale);
   let tab: Tab = "lungs";
   let mode: Mode = s.labels ? s.method : "lobes-ai";
+  /** 利用者が方式を選んだか（AI オーケストレータが使えると分かったとき、選び直しを上書きしない）。 */
+  let modeChosen = !!s.labels;
   let view: ViewMode = "fusion";
   let alpha = 0.6;
   let airways = true;
@@ -116,7 +118,11 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
   const analyze = () =>
     run(t("解析しています", "Analyzing"), async (progress) => {
       env = null;
-      if (mode === "lobes-ai") {
+      if (mode === "lobes-orch") {
+        // 画像を送る同意は、実際に送る提供側（MONAI Bundle）が別の画面で出す
+        usedCompute = true;
+        await session.segmentLobesViaOrchestrator(progress);
+      } else if (mode === "lobes-ai") {
         usedCompute = true;
         env = await session.segmentLobes(airways, progress);
         if (env) return t("実行の前に、計算機の準備が必要です。画像は送っていません。", "The compute environment is not ready. No image was sent.");
@@ -299,6 +305,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       const r = input({ type: "radio", name: "ld-mode", testid: `ld-mode-${value}`, checked: mode === value, style: "margin:0" });
       r.onchange = () => {
         mode = value;
+        modeChosen = true;
         env = null;
         render();
       };
@@ -326,6 +333,10 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     return panel(
       t("設定（パラメータ）", "Settings"),
       bold(t("肺野の抽出", "Lung segmentation")),
+      radio("lobes-orch", t("肺葉（AI・同梱の MONAI 経由）", "Lobes (AI, via the bundled MONAI)"), t(
+        "AI オーケストレータ経由で、MONAI Bundle の wholeBody_ct_segmentation（肺葉 5 つ＋気管）を使います。TotalSegmentator は要りません。画像は外部の計算機へ、同意のあとに送ります（MONAI Bundle の画面で確認します）。気管支は除けません（気管だけ除きます）。",
+        "Uses MONAI Bundle's wholeBody_ct_segmentation (5 lobes + trachea) through the AI Orchestrator. TotalSegmentator is not needed. The image is sent to the compute endpoint after your consent (asked by MONAI Bundle). Bronchi are not excluded (trachea only).",
+      )),
       radio("lobes-ai", t("肺葉（AI）", "Lobes (AI)"), t(
         `TotalSegmentator ${TOTALSEG_VERSION} を外部の計算機（Colab・Jupyter・この PC）で実行します。画像は本体が匿名化し、同意のあとに送ります。重みは計算機側で取得します。切除後などで欠けた肺葉も出力されることがあります。CPU でも動きますが時間がかかります。`,
         `Runs TotalSegmentator ${TOTALSEG_VERSION} on a compute endpoint. Images are de-identified and sent after your consent. May output a lobe that was resected. CPU works but is slow.`,
@@ -738,4 +749,11 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     renderHeader();
   });
   void session.loadConditions().then(render).catch(() => say(t("撮影条件を読めませんでした。", "Could not read acquisition settings."), true));
+  // AI オーケストレータが使えるなら、それを既定の方式にする（使えないときは従来の既定のまま。黙って切り替えない＝実行時の失敗は理由を出す）
+  void session.orchestratorAvailable().then((ok) => {
+    if (ok && !modeChosen && !s.labels) {
+      mode = "lobes-orch";
+      render();
+    }
+  });
 }
