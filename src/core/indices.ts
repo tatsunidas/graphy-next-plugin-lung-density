@@ -44,6 +44,8 @@ export interface DensityResult {
   regions: RegionStats[];
   /** 全肺の 1 HU ヒストグラム（index 0 = HIST_MIN）。 */
   histogram: Uint32Array;
+  /** 右肺・左肺それぞれの 1 HU ヒストグラム（レポート用）。 */
+  sideHistograms: { right: Uint32Array; left: Uint32Array };
   /** CT 値が −1024 以下の割合（装置の下限で切れていないかの目安）[%]。 */
   floorPercent: number;
   /** 上葉 − 下葉の %LAA（肺葉があるときだけ）。 */
@@ -163,8 +165,8 @@ export function computeDensity(
     return r;
   };
   const all = add(merge("all", [...RIGHT_LABELS, ...LEFT_LABELS], null));
-  add(merge("right", RIGHT_LABELS, null));
-  add(merge("left", LEFT_LABELS, null));
+  const rightM = add(merge("right", RIGHT_LABELS, null));
+  const leftM = add(merge("left", LEFT_LABELS, null));
   const lobeIds: Record<number, string> = { [L.RUL]: "RUL", [L.RML]: "RML", [L.RLL]: "RLL", [L.LUL]: "LUL", [L.LLL]: "LLL" };
   for (const label of LOBE_LABELS) add(merge(lobeIds[label]!, [label], null));
   for (const [name, set] of [["right", RIGHT_LABELS], ["left", LEFT_LABELS]] as const) {
@@ -181,6 +183,7 @@ export function computeDensity(
     threshold: { ...threshold },
     regions,
     histogram: all ? all.hist : new Uint32Array(BINS),
+    sideHistograms: { right: rightM ? rightM.hist : new Uint32Array(BINS), left: leftM ? leftM.hist : new Uint32Array(BINS) },
     floorPercent: lungTotal ? (100 * floor) / lungTotal : 0,
     upperMinusLower: { right: diff("RUL", "RLL"), left: diff("LUL", "LLL") },
     zoneBasis: bounds ? "landmarks" : "thirds",

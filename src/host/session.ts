@@ -8,7 +8,7 @@ import { isLung, L, LABEL_COLORS, LABEL_NAMES } from "../core/labels";
 import { type PatientInfo, parsePatient } from "../core/patient";
 import type { Mips } from "../core/mip";
 import { FUSION_STOPS, GAS_STOPS, renderMip, renderSlice, type ViewMode } from "../core/render";
-import { reportHtml } from "../core/reportHtml";
+import { reportHtml, type ReportDocument } from "../core/reportHtml";
 import { type LevelRow, type Method, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
 import { type ZoneBounds, zoneBounds } from "../core/zones";
 import { carinaSlice, type TracheaAir } from "../core/tracheaAir";
@@ -445,6 +445,29 @@ export class Session {
     return out;
   }
 
+  /** 冠状断・右矢状断・左矢状断の MIP を、LAA と Gas Fraction のフュージョンで描く（断面の線なし）。 */
+  private mipImages(): NonNullable<ReportDocument["mipImages"]> {
+    const mips = this.s.mips!;
+    const out: NonNullable<ReportDocument["mipImages"]> = { laa: {}, gas: {} };
+    for (const kind of ["laa", "gas"] as const) {
+      for (const name of ["cor", "sagR", "sagL"] as const) {
+        const pr = mips[name];
+        const src = document.createElement("canvas");
+        src.width = pr.width;
+        src.height = pr.height;
+        const image = src.getContext("2d")!.createImageData(pr.width, pr.height);
+        image.data.set(renderMip(pr, kind, 0.6, kind === "laa" ? this.s.threshold : null, null));
+        src.getContext("2d")!.putImageData(image, 0, 0);
+        const canvas = document.createElement("canvas");
+        canvas.width = pr.width;
+        canvas.height = Math.round(pr.height * pr.aspect);
+        canvas.getContext("2d")!.drawImage(src, 0, 0, canvas.width, canvas.height);
+        out[kind]![name] = canvas.toDataURL("image/png");
+      }
+    }
+    return out;
+  }
+
   /** 患者・検査の情報を載せた印刷用の PDF。患者の情報はここで読み、状態に残さない。 */
   private async renderReport(t: Tr, input: ReportInput): Promise<Uint8Array> {
     const report = await this.report();
@@ -455,6 +478,7 @@ export class Session {
       patient: parsePatient(await this.tags()),
       flags: this.s.flags,
       levelImages: this.levelImages(report),
+      mipImages: this.mipImages(),
       findings: input.findings ?? "",
       author: input.author ?? "",
       createdAt: new Date().toLocaleString("sv-SE"),
