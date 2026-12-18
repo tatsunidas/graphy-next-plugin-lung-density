@@ -2,16 +2,17 @@
 import type { PluginVolume, SaveFileResult, SegmentationResult, SrResult, Viewer2DPluginHost, ViewerSegment, ViewerTarget } from "../../graphy-plugin";
 import { buildProbeScript, buildRunScript, installCommand, missingPackages, parseNpyU8, TOTALSEG_VERSION, toVolumeOrder } from "../compute/lobes";
 import { type Conditions, EMPTY_CONDITIONS, parseConditions, warnings } from "../core/conditions";
-import { isAxial, pixelAreaMm2, sliceSpacingMm } from "../core/grid";
-import { DEFAULT_THRESHOLD, sliceStats, type Threshold } from "../core/indices";
+import { isAxial, sliceSpacingMm } from "../core/grid";
+import { DEFAULT_THRESHOLD, type Threshold } from "../core/indices";
 import { isLung, L, LABEL_COLORS, LABEL_NAMES } from "../core/labels";
 import { type PatientInfo, parsePatient } from "../core/patient";
-import type { Mips } from "../core/mip";
-import { FUSION_STOPS, GAS_STOPS, renderMip, renderSlice, type ViewMode } from "../core/render";
+import { drawGuides, lungRichestPosition, type Plane, planeMap, type PlaneImage, type Position, renderPlane } from "../core/planes";
+import { FUSION_STOPS, GAS_STOPS, type ViewMode } from "../core/render";
 import { reportHtml, type ReportDocument } from "../core/reportHtml";
-import { type LevelRow, type Method, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
-import { type ZoneBounds, zoneBounds } from "../core/zones";
-import { carinaSlice, type TracheaAir } from "../core/tracheaAir";
+import { type Method, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
+import { type TracheaAir } from "../core/tracheaAir";
+import { checkBoundaries, lungExtent, type ZoneBoundaries } from "../core/zones";
+import { buildVr3d, type Vr3d } from "../core/volume3d";
 import type { DensityResult } from "../core/indices";
 import { type Tr } from "../ui/text";
 import { Cancelled, runTask, type Running } from "./worker";
@@ -46,8 +47,6 @@ export interface EnvProblem {
   command: string;
   problem: string | null;
 }
-
-export type LevelName = LevelRow["level"];
 
 /** レポートに載せる、利用者が書く欄。 */
 export interface ReportInput {
@@ -87,8 +86,10 @@ export class SeriesState {
   tracheaAir: TracheaAir | null = null;
   conditions: Conditions = { ...EMPTY_CONDITIONS };
   conditionsRead = false;
-  levels: Partial<Record<LevelName, number>> = {};
-  mips: Mips | null = null;
+  /** 利用者が指定した肺野の境界。null なら既定（両肺の上端〜下端の 3 等分）。 */
+  zonesManual: ZoneBoundaries | null = null;
+  /** 画面の MPR の位置。PDF・PNG の図も同じ位置を使う。 */
+  position: Position | null = null;
   /** 計算中。ボリュームの配列は Worker へ渡しているので、この間は読めない。 */
   busy = false;
   running: Running | null = null;
@@ -177,8 +178,8 @@ export class Session {
     this.s.flags = flags;
     this.s.confirmed = false;
     this.s.density = null;
-    this.s.mips = null;
-    this.s.levels = {};
+    this.s.zonesManual = null;
+    this.s.position = null;
   }
 
   async segmentClassic(onProgress: Progress): Promise<void> {
@@ -348,16 +349,10 @@ export class Session {
     this.setLabels(labels, as?.method ?? "imported", as?.detail ?? `masks: ${names.join(", ")}`, as?.flags ?? []);
   }
 
-  /** 気管の分岐部が分からない抽出では null（領域は各肺の高さの 3 等分に戻る）。 */
-  private zoneBoundsNow(): ZoneBounds | null {
-    if (this.s.flags.includes("no-carina") || this.s.flags.includes("no-trachea") || !this.s.labels || !this.s.volume) return null;
-    return zoneBounds(this.s.labels, this.s.volume);
-  }
-
   private async runDensity(threshold: Threshold, onProgress: Progress) {
     if (!this.s.labels) throw new Refusal("not-segmented");
     const v = await this.ensureVolume(onProgress);
-    const r = await this.work({ type: "density", data: v.data, labels: this.s.labels, grid: { dims: v.dims, indexToWorld: v.indexToWorld }, threshold, bounds: this.zoneBoundsNow() }, onProgress);
+    const r = await this.work({ type: "density", data: v.data, labels: this.s.labels, grid: { dims: v.dims, indexToWorld: v.indexToWorld }, threshold, zones: this.s.zonesManual }, onProgress);
     if (r.type !== "density") throw new Error("unexpected");
     return r;
   }
@@ -371,33 +366,30 @@ export class Session {
     const r = await this.runDensity(threshold, onProgress);
     this.s.threshold = { ...threshold };
     this.s.density = r.density;
-    this.s.mips = r.mips;
     // 分岐部が分からない抽出では、気管とした所が気管とは限らないので使わない
     const carinaKnown = !this.s.flags.includes("no-carina") && !this.s.flags.includes("no-trachea");
     this.s.tracheaAir = carinaKnown ? r.tracheaAir : null;
-    // 3 断面の既定: 上 = 肺の上端、中 = 気管分岐部、下 = 肺の下端。手で置いたものは上書きしない
-    const b = this.zoneBoundsNow();
-    if (b) {
-      if (this.s.levels.upper === undefined) this.s.levels.upper = b.slices.top;
-      if (this.s.levels.middle === undefined) this.s.levels.middle = b.slices.carina;
-      if (this.s.levels.lower === undefined) this.s.levels.lower = b.slices.bottom;
-    } else if (carinaKnown && this.s.levels.middle === undefined) {
-      const k = carinaSlice(this.s.labels!, this.s.volume!);
-      if (k !== null) this.s.levels.middle = k;
-    }
     return r.density;
   }
 
-  async levelRows(): Promise<LevelRow[]> {
-    const v = this.s.volume;
-    if (!v || !this.s.labels) return [];
-    const rows: LevelRow[] = [];
-    for (const level of ["upper", "middle", "lower"] as const) {
-      const k = this.s.levels[level];
-      if (k === undefined) continue;
-      rows.push({ level, sliceNumber: (await this.stackIndexOf(k)) + 1, ...sliceStats(v.data, this.s.labels, v, k, this.s.threshold, pixelAreaMm2(v)) });
+  /** 肺野の境界を指定して指標だけ計算し直す（null で既定の 3 等分に戻す。抽出はやり直さない）。 */
+  async setZones(zones: ZoneBoundaries | null, onProgress: Progress): Promise<DensityResult> {
+    if (!this.s.labels) throw new Refusal("not-segmented");
+    const v = await this.ensureVolume(onProgress);
+    if (zones) {
+      const extent = lungExtent(this.s.labels, v);
+      if (!extent) throw new Refusal("no-lung");
+      const check = checkBoundaries(zones, extent);
+      if (check !== "ok") throw new Refusal(check);
     }
-    return rows;
+    const before = this.s.zonesManual;
+    this.s.zonesManual = zones ? { ...zones, source: "manual" } : null;
+    try {
+      return await this.measure(this.s.threshold, onProgress);
+    } catch (e) {
+      this.s.zonesManual = before;
+      throw e;
+    }
   }
 
   async report(): Promise<Report> {
@@ -414,7 +406,6 @@ export class Session {
       conditions: this.s.conditions,
       warnings: this.s.conditionsRead ? warnings(this.s.conditions) : [],
       tracheaAir: this.s.tracheaAir,
-      levels: await this.levelRows(),
     };
   }
 
@@ -483,46 +474,34 @@ export class Session {
     });
   }
 
-  /** 指定した断面の画像（文字を入れない）。 */
-  private levelImages(r: Report): Partial<Record<LevelName, string>> {
+  /** 画像を PNG の data URL にする。画素が正方でない画像は、実寸の縦横比に直し、十字線と肺野の境界を引く。 */
+  private planePng(img: PlaneImage, plane: Plane, pos: Position): string {
     const v = this.s.volume!;
-    const [nx, ny] = v.dims;
-    const out: Partial<Record<LevelName, string>> = {};
-    for (const row of r.levels) {
-      const slice = document.createElement("canvas");
-      slice.width = nx;
-      slice.height = ny;
-      const image = slice.getContext("2d")!.createImageData(nx, ny);
-      image.data.set(renderSlice(v.data, this.s.labels!, v, this.s.levels[row.level]!, this.s.threshold));
-      slice.getContext("2d")!.putImageData(image, 0, 0);
-      // 画素が正方でない画像は、実寸の縦横比に直す
-      const canvas = document.createElement("canvas");
-      canvas.width = nx;
-      canvas.height = Math.round(ny * (v.spacing[1] / v.spacing[0]));
-      canvas.getContext("2d")!.drawImage(slice, 0, 0, canvas.width, canvas.height);
-      out[row.level] = canvas.toDataURL("image/png");
-    }
-    return out;
+    const src = document.createElement("canvas");
+    src.width = img.width;
+    src.height = img.height;
+    const image = src.getContext("2d")!.createImageData(img.width, img.height);
+    image.data.set(img.rgba);
+    src.getContext("2d")!.putImageData(image, 0, 0);
+    const canvas = document.createElement("canvas");
+    canvas.width = img.width;
+    canvas.height = Math.round(img.height * img.aspect);
+    const ctx = canvas.getContext("2d")!;
+    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+    drawGuides(ctx, planeMap(v), plane, pos, this.s.density?.zones ?? null, 1, img.aspect, img.width, img.height);
+    return canvas.toDataURL("image/png");
   }
 
-  /** 冠状断・右矢状断・左矢状断の MIP を、LAA と Gas Fraction のフュージョンで描く（断面の線なし）。 */
-  private mipImages(): NonNullable<ReportDocument["mipImages"]> {
-    const mips = this.s.mips!;
-    const out: NonNullable<ReportDocument["mipImages"]> = { laa: {}, gas: {} };
+  /** いまの位置を通る Ax・Cor・Sag を、LAA と Gas Fraction のフュージョンで描く（PDF 用）。 */
+  private planeImages(): NonNullable<ReportDocument["planeImages"]> {
+    const v = this.s.volume!;
+    const labels = this.s.labels!;
+    const pos = this.s.position ?? lungRichestPosition(labels, v);
+    const out: NonNullable<ReportDocument["planeImages"]> = { laa: {}, gas: {} };
     for (const kind of ["laa", "gas"] as const) {
-      for (const name of ["cor", "sagR", "sagL"] as const) {
-        const pr = mips[name];
-        const src = document.createElement("canvas");
-        src.width = pr.width;
-        src.height = pr.height;
-        const image = src.getContext("2d")!.createImageData(pr.width, pr.height);
-        image.data.set(renderMip(pr, kind, 0.6, kind === "laa" ? this.s.threshold : null, null));
-        src.getContext("2d")!.putImageData(image, 0, 0);
-        const canvas = document.createElement("canvas");
-        canvas.width = pr.width;
-        canvas.height = Math.round(pr.height * pr.aspect);
-        canvas.getContext("2d")!.drawImage(src, 0, 0, canvas.width, canvas.height);
-        out[kind]![name] = canvas.toDataURL("image/png");
+      for (const plane of ["ax", "cor", "sag"] as const) {
+        const index = plane === "ax" ? pos.k : plane === "cor" ? pos.j : pos.i;
+        out[kind]![plane] = this.planePng(renderPlane(v.data, labels, v, plane, index, kind === "laa" ? this.s.threshold : null, kind, 0.6), plane, pos);
       }
     }
     return out;
@@ -537,8 +516,7 @@ export class Session {
       report,
       patient: parsePatient(await this.tags()),
       flags: this.s.flags,
-      levelImages: this.levelImages(report),
-      mipImages: this.mipImages(),
+      planeImages: this.planeImages(),
       findings: input.findings ?? "",
       author: input.author ?? "",
       createdAt: new Date().toLocaleString("sv-SE"),
@@ -575,89 +553,48 @@ export class Session {
     return this.host.file.saveAs({ defaultName: "lung-density.csv", bytes: new TextEncoder().encode(text), filters: [{ name: "CSV", extensions: ["csv"] }] });
   }
 
-  /** 説明用の画像: 選んだ断面（上・中・下）を横に並べ、数値を添える。 */
-  async renderFigure(): Promise<HTMLCanvasElement> {
-    const r = await this.report();
-    const v = this.s.volume!;
-    if (!r.levels.length) throw new Refusal("no-levels");
-    const [nx, ny] = v.dims;
-    // 1 断面の幅を 512 px 以上にして、文字が読める大きさにする
-    const scale = Math.max(1, Math.ceil(512 / nx));
-    const w = nx * scale;
-    const h = Math.round(ny * scale * (v.spacing[1] / v.spacing[0]));
-    const text = 20;
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(w * r.levels.length, 900);
-    canvas.height = h + text * 5;
-    const ctx = canvas.getContext("2d")!;
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    r.levels.forEach((row, i) => {
-      const slice = document.createElement("canvas");
-      slice.width = nx;
-      slice.height = ny;
-      const image = slice.getContext("2d")!.createImageData(nx, ny);
-      image.data.set(renderSlice(v.data, this.s.labels!, v, this.s.levels[row.level]!, this.s.threshold));
-      slice.getContext("2d")!.putImageData(image, 0, 0);
-      ctx.drawImage(slice, i * w, 0, w, h);
-      ctx.fillStyle = "#fff";
-      ctx.font = `${text}px sans-serif`;
-      const name = { upper: "上肺野", middle: "中肺野", lower: "下肺野" }[row.level];
-      ctx.fillText(`${name}（${row.sliceNumber} 枚目）`, i * w + text, h + text * 1.4);
-      ctx.fillText(`低吸収域 ${row.total.laaPercent?.toFixed(1) ?? "—"} %`, i * w + text, h + text * 2.7);
-      ctx.fillText("R", i * w + text / 2, h / 2);
-    });
-    const all = r.density.regions[0]!;
-    ctx.fillText(`全肺 低吸収域 ${all.laaPercent.toFixed(1)} %（${this.s.threshold.operator} ${this.s.threshold.hu} HU）　研究用。診断には使いません。`, text, h + text * 4.4);
-    return canvas;
-  }
-
-  async saveFigure(): Promise<SaveFileResult> {
-    const canvas = await this.renderFigure();
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!blob) throw new Refusal("png-failed");
-    return this.host.file.saveAs({ defaultName: "lung-density.png", bytes: new Uint8Array(await blob.arrayBuffer()), filters: [{ name: "PNG", extensions: ["png"] }] });
-  }
-
-  /** 説明用の画像（フュージョン）: Ax と 3 枚の MIP を 2×2 に並べる。患者の情報は入れない。 */
-  async renderFusionFigure(t: Tr, mode: ViewMode, alpha: number, k: number): Promise<HTMLCanvasElement> {
+  /** 説明用の画像（フュージョン）: 同じ位置を通る Ax・Cor・Sag を横に並べる。患者の情報は入れない。 */
+  async renderFusionFigure(t: Tr, mode: ViewMode, alpha: number, pos: Position): Promise<HTMLCanvasElement> {
     const v = this.s.volume;
-    const mips = this.s.mips;
-    if (!v || !this.s.labels || !mips || !this.s.density) throw new Refusal("not-measured");
-    const [nx, ny] = v.dims;
+    const labels = this.s.labels;
+    if (!v || !labels || !this.s.density) throw new Refusal("not-measured");
+    const m = planeMap(v);
     const cell = 512;
     const label = 22;
     const th = this.s.threshold;
-    const tiles: { rgba: Uint8ClampedArray; w: number; h: number; aspect: number; caption: string }[] = [
-      { rgba: renderSlice(v.data, this.s.labels, v, k, th, mode, alpha), w: nx, h: ny, aspect: v.spacing[1] / v.spacing[0], caption: `Ax ${k + 1} / ${v.dims[2]}` },
-      { rgba: renderMip(mips.cor, mode, alpha, th, mips.rowOfK[k]!), w: mips.cor.width, h: mips.cor.height, aspect: mips.cor.aspect, caption: t("Cor MIP（両肺）", "Cor MIP (both lungs)") },
-      { rgba: renderMip(mips.sagR, mode, alpha, th, mips.rowOfK[k]!), w: mips.sagR.width, h: mips.sagR.height, aspect: mips.sagR.aspect, caption: t("右肺 Sag MIP", "Right lung Sag MIP") },
-      { rgba: renderMip(mips.sagL, mode, alpha, th, mips.rowOfK[k]!), w: mips.sagL.width, h: mips.sagL.height, aspect: mips.sagL.aspect, caption: t("左肺 Sag MIP", "Left lung Sag MIP") },
-    ];
-    const sized = tiles.map((x) => {
-      const scale = cell / x.w;
-      return { ...x, dw: cell, dh: Math.round(x.h * x.aspect * scale) };
+    const planes = ["ax", "cor", "sag"] as const;
+    const tiles = planes.map((plane) => {
+      const index = plane === "ax" ? pos.k : plane === "cor" ? pos.j : pos.i;
+      const img = renderPlane(v.data, labels, v, plane, index, th, mode, alpha);
+      const scale = cell / img.width;
+      return { plane, img, dh: Math.round(img.height * img.aspect * scale), scale };
     });
-    const rowH = [Math.max(sized[0]!.dh, sized[1]!.dh), Math.max(sized[2]!.dh, sized[3]!.dh)];
+    const rowH = Math.max(...tiles.map((x) => x.dh));
     const canvas = document.createElement("canvas");
-    canvas.width = cell * 2;
-    canvas.height = rowH[0]! + rowH[1]! + 70;
+    canvas.width = cell * 3;
+    canvas.height = rowH + 70;
     const ctx = canvas.getContext("2d")!;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    sized.forEach((x, n) => {
+    const captions: Record<Plane, string> = { ax: `Ax ${pos.k + 1} / ${v.dims[2]}`, cor: t("Cor（冠状断）", "Cor (coronal)"), sag: t("Sag（矢状断）", "Sag (sagittal)") };
+    tiles.forEach((x, n) => {
       const raw = document.createElement("canvas");
-      raw.width = x.w;
-      raw.height = x.h;
-      const image = raw.getContext("2d")!.createImageData(x.w, x.h);
-      image.data.set(x.rgba);
+      raw.width = x.img.width;
+      raw.height = x.img.height;
+      const image = raw.getContext("2d")!.createImageData(x.img.width, x.img.height);
+      image.data.set(x.img.rgba);
       raw.getContext("2d")!.putImageData(image, 0, 0);
-      const ox = (n % 2) * cell;
-      const oy = n < 2 ? 0 : rowH[0]!;
-      ctx.drawImage(raw, ox, oy, x.dw, x.dh);
+      // 1 枚ずつ別のキャンバスに描いて、十字線と境界線を引いてから並べる
+      const one = document.createElement("canvas");
+      one.width = cell;
+      one.height = x.dh;
+      const c1 = one.getContext("2d")!;
+      c1.drawImage(raw, 0, 0, cell, x.dh);
+      drawGuides(c1, m, x.plane, pos, this.s.density?.zones ?? null, x.scale, x.img.aspect * x.scale, x.img.width, x.img.height);
+      ctx.drawImage(one, n * cell, 0);
       ctx.fillStyle = "#fff";
       ctx.font = `${label - 4}px sans-serif`;
-      ctx.fillText(x.caption, ox + 6, oy + label - 6);
+      ctx.fillText(captions[x.plane], n * cell + 6, label - 6);
     });
     const modeName: Record<string, [string, string]> = {
       plain: ["原画", "Original"], laa: [`低吸収域（${th.operator} ${th.hu} HU）`, `LAA (${th.operator} ${th.hu} HU)`],
@@ -675,20 +612,33 @@ export class Session {
       const span = list[list.length - 1]![0] - first;
       const stops = list.map(([x, c]) => [(x - first) / span, c] as const);
       const grad = ctx.createLinearGradient(8, 0, 308, 0);
-      for (const [pos, c] of stops) grad.addColorStop(pos, `rgb(${c.map(Math.round).join(",")})`);
+      for (const [pos2, c] of stops) grad.addColorStop(pos2, `rgb(${c.map(Math.round).join(",")})`);
       ctx.fillStyle = grad;
       ctx.fillRect(8, y + 8, 300, 10);
     }
     ctx.fillStyle = "#fff";
-    ctx.fillText(t("研究用。診断には使いません。MIP は肺のマスクの内側だけを投影しています。", "Research use only. MIPs project the lung mask interior only."), 8, canvas.height - 8);
+    ctx.fillText(t("研究用。診断には使いません。水色の線は 3 面の交わる位置、点線は肺野（上・中・下）の境界です。", "Research use only. Cyan lines mark where the three planes meet; dotted lines are the zone (upper / middle / lower) boundaries."), 8, canvas.height - 8);
     return canvas;
   }
 
-  async saveFusionFigure(t: Tr, mode: ViewMode, alpha: number, k: number): Promise<SaveFileResult> {
-    const canvas = await this.renderFusionFigure(t, mode, alpha, k);
+  async saveFusionFigure(t: Tr, mode: ViewMode, alpha: number, pos: Position): Promise<SaveFileResult> {
+    const canvas = await this.renderFusionFigure(t, mode, alpha, pos);
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
     if (!blob) throw new Refusal("png-failed");
     return this.host.file.saveAs({ defaultName: "lung-density-fusion.png", bytes: new Uint8Array(await blob.arrayBuffer()), filters: [{ name: "PNG", extensions: ["png"] }] });
+  }
+
+  private vrCache: { labels: Uint8Array; key: string; vol: Vr3d | null } | null = null;
+
+  /** VR 用の粗い格子（抽出かしきい値が変わったときだけ作り直す）。肺が無ければ null。 */
+  vr3d(): Vr3d | null {
+    const v = this.s.volume;
+    if (!v || !this.s.labels) throw new Refusal("not-segmented");
+    const key = `${this.s.threshold.operator}${this.s.threshold.hu}`;
+    if (this.vrCache && this.vrCache.labels === this.s.labels && this.vrCache.key === key) return this.vrCache.vol;
+    const vol = buildVr3d(v.data, this.s.labels, { dims: v.dims, indexToWorld: v.indexToWorld }, this.s.threshold);
+    this.vrCache = { labels: this.s.labels, key, vol };
+    return vol;
   }
 
   async previousRecords(): Promise<SavedRecord[]> {

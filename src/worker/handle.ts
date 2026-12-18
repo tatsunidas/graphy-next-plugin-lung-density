@@ -2,18 +2,17 @@
 import { type ClassicFlag, extractLungs } from "../core/classic";
 import type { Grid } from "../core/grid";
 import { computeDensity, type DensityResult, type Threshold } from "../core/indices";
-import { computeMips, type Mips } from "../core/mip";
-import type { ZoneBounds } from "../core/zones";
+import type { ZoneBoundaries } from "../core/zones";
 import { tracheaAir, type TracheaAir } from "../core/tracheaAir";
 
 export type Task =
   | { type: "classic"; data: Float32Array; grid: Grid }
-  | { type: "density"; data: Float32Array; labels: Uint8Array; grid: Grid; threshold: Threshold; bounds: ZoneBounds | null };
+  | { type: "density"; data: Float32Array; labels: Uint8Array; grid: Grid; threshold: Threshold; zones: ZoneBoundaries | null };
 
 export type TaskResult =
   | { type: "classic"; data: Float32Array; ok: true; labels: Uint8Array; thresholdHu: number; flags: ClassicFlag[] }
   | { type: "classic"; data: Float32Array; ok: false; reason: string }
-  | { type: "density"; data: Float32Array; labels: Uint8Array; density: DensityResult; mips: Mips; tracheaAir: TracheaAir | null };
+  | { type: "density"; data: Float32Array; labels: Uint8Array; density: DensityResult; tracheaAir: TracheaAir | null };
 
 export function handle(task: Task, onProgress: (f: number, stage: string) => void): TaskResult {
   if (task.type === "classic") {
@@ -23,11 +22,9 @@ export function handle(task: Task, onProgress: (f: number, stage: string) => voi
       : { type: "classic", data: task.data, ok: false, reason: r.reason };
   }
   onProgress(0.1, "density");
-  const density = computeDensity(task.data, task.labels, task.grid, task.threshold, task.bounds);
-  onProgress(0.6, "mip");
-  const mips = computeMips(task.data, task.labels, task.grid);
+  const density = computeDensity(task.data, task.labels, task.grid, task.threshold, task.zones);
   onProgress(0.8, "trachea");
-  return { type: "density", data: task.data, labels: task.labels, density, mips, tracheaAir: tracheaAir(task.data, task.labels, task.grid) };
+  return { type: "density", data: task.data, labels: task.labels, density, tracheaAir: tracheaAir(task.data, task.labels, task.grid) };
 }
 
 export function transferables(x: object): ArrayBuffer[] {

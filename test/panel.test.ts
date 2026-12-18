@@ -6,17 +6,27 @@ import { forgetStates } from "../src/host/session";
 import { activate } from "../src/ui";
 import { phantom, type PhantomOptions } from "./phantom";
 
-/** 描いた画素を要素に残す（モードやスライスで画像が変わったかを見る）。 */
+/** 描いた画素・線の色・文字を要素に残す（モードやスライスで画像が変わったか、ヒストグラムの系列が描かれたかを見る）。 */
+type Rec = HTMLCanvasElement & { __pixels?: Uint8ClampedArray; __strokes?: string[]; __texts?: string[] };
 HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement) {
-  const canvas = this as HTMLCanvasElement & { __pixels?: Uint8ClampedArray };
-  return {
-    fillRect: () => {},
-    fillText: () => {},
-    drawImage: () => {},
+  const canvas = this as Rec;
+  const base: Record<string, unknown> = {
+    canvas,
+    strokeStyle: "",
+    clearRect: () => {
+      canvas.__strokes = [];
+      canvas.__texts = [];
+    },
+    stroke() {
+      (canvas.__strokes ??= []).push(String((this as { strokeStyle: string }).strokeStyle));
+    },
+    fillText: (t: string) => (canvas.__texts ??= []).push(t),
     putImageData: (img: { data: Uint8ClampedArray }) => void (canvas.__pixels = img.data.slice()),
     createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
     createLinearGradient: () => ({ addColorStop: () => {} }),
   };
+  // 描画の細かい呼び出し（線・塗り・変換）は何もしない
+  return new Proxy(base, { get: (target, prop) => (prop in target ? target[prop as string] : () => {}) });
 } as never;
 HTMLCanvasElement.prototype.toBlob = function (done: BlobCallback) {
   done({ arrayBuffer: async () => new ArrayBuffer(8) } as Blob);
@@ -72,7 +82,9 @@ function fakeHost(o: PhantomOptions & { modality?: string; env?: object; unit?: 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.querySelector<T>(`[data-testid="${id}"]`);
 const click = (id: string) => $<HTMLButtonElement>(id)!.click();
 const status = () => $("ld-status")!.textContent!;
-const pixels = (id: string) => ($(id) as HTMLCanvasElement & { __pixels?: Uint8ClampedArray }).__pixels!;
+const pixels = (id: string) => ($(id) as Rec).__pixels!;
+const strokes = (id: string) => ($(id) as Rec).__strokes ?? [];
+const texts = (id: string) => ($(id) as Rec).__texts ?? [];
 const same = (a: Uint8ClampedArray, b: Uint8ClampedArray) => a.length === b.length && a.every((v, i) => v === b[i]);
 const done = () => vi.waitFor(() => expect($("ld-progress")!.style.display).toBe("none"), { timeout: 20000, interval: 20 });
 
@@ -95,24 +107,20 @@ describe("画面", () => {
     expect($("ld-results")!.textContent).toContain("Gas Fraction");
     expect($("ld-confirm-state")!.textContent).toContain("目視未確認");
 
-    await vi.waitFor(() => expect($("ld-levels")!.textContent).toContain("中（気管分岐部）"));
-    click("ld-set-upper");
-    await done();
-    await vi.waitFor(() => expect($("ld-levels")!.querySelectorAll("tr")).toHaveLength(4)); // 見出し + 上・中・下（測定時に 3 つとも既定で入る）
-    // タイルのスライス 76（0 始まり）→ 画像番号 77
-    expect($("ld-levels")!.querySelectorAll("tr")[1]!.children[1]!.textContent).toBe("77");
+    expect($("ld-levels")).toBeNull(); // 3 断面は無い
+    expect($("ld-out-png")).toBeNull();
+    expect($("ld-tab-results")!.textContent).toBe("② 結果");
 
     for (const [id, key] of [["ld-out-show", "show"], ["ld-out-seg-lung", "seg"], ["ld-out-sr", "sr"], ["ld-out-csv", "saveAs"]] as const) {
       click(id);
       await done();
       expect(calls[key]?.length).toBeGreaterThan(0);
     }
-    click("ld-out-png");
-    await done();
-    expect(calls.saveAs).toHaveLength(2);
+    expect(calls.saveAs).toHaveLength(1);
+    expect(new TextDecoder().decode((calls.saveAs![0] as { bytes: Uint8Array }).bytes)).not.toContain("level");
     click("ld-out-fusion-png");
     await done();
-    expect(calls.saveAs).toHaveLength(3);
+    expect(calls.saveAs).toHaveLength(2);
     expect(calls.saveAs!.at(-1)).toMatchObject({ defaultName: "lung-density-fusion.png" });
 
     click("ld-tab-compare");
@@ -136,27 +144,40 @@ describe("画面", () => {
     expect($("ld-status")!.textContent).not.toContain("SECRET");
   });
 
-  it("結果: 4 つの表示モードで画像が変わり、MIP が 3 枚、Ax のスライスを選んで 3 断面にできる", { timeout: 60000 }, async () => {
-    const { host } = fakeHost();
-    activate(host);
+  /** ファントムの肺は −850 HU なので、しきい値を −800 にして低吸収域に色が付くようにする。 */
+  async function analyzeWithColor(f: ReturnType<typeof fakeHost>) {
+    activate(f.host);
     $<HTMLInputElement>("ld-mode-classic")!.click();
-    // ファントムの肺は −850 HU なので、しきい値を −800 にして低吸収域に色が付くようにする
     const hu = $<HTMLInputElement>("ld-threshold")!;
     hu.value = "-800";
     hu.dispatchEvent(new Event("change"));
     click("ld-run");
     await done();
-    const axByMode: Record<string, Uint8ClampedArray> = {};
+  }
+  const rowOf = (name: string) => Array.from($("ld-results")!.querySelectorAll("tr")).find((r) => r.children[0]!.textContent === name)!;
+  const volumeOf = (name: string) => Number(rowOf(name).children[1]!.textContent);
+
+  it("結果: 2×2（Ax・Cor・Sag・VR）。4 つの表示モードで 3 面の画像が変わり、MIP は無い。スライダーとクリックで 3 面共通の位置が動く", { timeout: 60000 }, async () => {
+    await analyzeWithColor(fakeHost());
+    expect($("ld-mpr")!.children).toHaveLength(4);
+    for (const id of ["ld-ax", "ld-cor", "ld-sag", "ld-vr"]) expect($(id), id).not.toBeNull();
+    for (const id of ["ld-mip-cor", "ld-mip-sag-r", "ld-mip-sag-l", "ld-levels"]) expect($(id), id).toBeNull();
+    const byMode: Record<string, Record<string, Uint8ClampedArray>> = {};
     for (const m of ["plain", "laa", "fusion", "gas"]) {
       click(`ld-view-mode-${m}`);
       expect($(`ld-view-mode-${m}`)!.getAttribute("aria-pressed")).toBe("true");
-      axByMode[m] = pixels("ld-ax");
-      for (const id of ["ld-mip-cor", "ld-mip-sag-r", "ld-mip-sag-l"]) expect(pixels(id).some((v, i) => i % 4 !== 3 && v > 0), `${m} ${id}`).toBe(true);
+      byMode[m] = { ax: pixels("ld-ax"), cor: pixels("ld-cor"), sag: pixels("ld-sag") };
+      for (const id of ["ld-cor", "ld-sag"]) expect(pixels(id).some((v, i) => i % 4 !== 3 && v > 0), `${m} ${id}`).toBe(true);
     }
-    const ms = Object.keys(axByMode);
-    for (let a = 0; a < ms.length; a++) for (let b = a + 1; b < ms.length; b++) expect(same(axByMode[ms[a]!]!, axByMode[ms[b]!]!), `${ms[a]} vs ${ms[b]}`).toBe(false);
+    const ms = Object.keys(byMode);
+    for (const plane of ["ax", "cor", "sag"]) {
+      for (let a = 0; a < ms.length; a++) for (let b = a + 1; b < ms.length; b++) {
+        expect(same(byMode[ms[a]!]![plane]!, byMode[ms[b]!]![plane]!), `${plane}: ${ms[a]} vs ${ms[b]}`).toBe(false);
+      }
+    }
     expect($("ld-legend")!.textContent).toContain("0.70");
 
+    // Ax のスライダー: 位置が動き、Ax だけでなく Cor・Sag の十字線の位置（描き直し）も追従する
     const slider = $<HTMLInputElement>("ld-ax-slice")!;
     const before = pixels("ld-ax");
     const initial = slider.value;
@@ -165,10 +186,116 @@ describe("画面", () => {
     expect($("ld-ax-label")!.textContent).toBe(`${Number(initial) + 6} / 120`);
     expect(same(before, pixels("ld-ax"))).toBe(false);
 
-    click("ld-level-use-ax-upper");
-    await vi.waitFor(() => expect($("ld-levels")!.querySelectorAll("tr")).toHaveLength(4)); // 見出し + 上・中・下（測定時に 3 つとも既定で入る）
-    const rows = Array.from($("ld-levels")!.querySelectorAll("tr")).slice(1).map((r) => [r.children[0]!.textContent, r.children[1]!.textContent]);
-    expect(rows.find((r) => r[0]!.startsWith("上"))![1]).toBe(String(Number(initial) + 6));
+    // Cor の左上の画素をクリック → i=0（右端の列）・最も頭側のスライス。Sag と Ax の位置が追従する
+    const cor = $("ld-cor")!;
+    cor.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100, right: 100, bottom: 100, x: 0, y: 0, toJSON: () => ({}) });
+    cor.dispatchEvent(new MouseEvent("click", { clientX: 0, clientY: 0 }));
+    expect($("ld-ax-label")!.textContent).toBe("120 / 120");
+    expect($<HTMLInputElement>("ld-sag-slice")!.value).toBe("1");
+    expect($("ld-sag-label")!.textContent).toBe("1 / 160");
+  });
+
+  it("ヒストグラム: 両肺・右肺・左肺を重ね、チェックで表示を切り替える。全部外すと理由を出す。幅は表と同じ 100%", { timeout: 60000 }, async () => {
+    await analyzeWithColor(fakeHost());
+    expect($("ld-histogram")!.style.width).toBe("100%");
+    expect($("ld-results")!.style.width).toBe("100%");
+    for (const id of ["all", "right", "left"]) expect($<HTMLInputElement>(`ld-hist-${id}`)!.checked, id).toBe(true);
+    const color = { all: "#d9e2ec", right: "#4ea1ff", left: "#ffa94d" };
+    expect(Object.values(color).every((c) => strokes("ld-histogram").includes(c))).toBe(true);
+    const off = (id: "all" | "right" | "left") => {
+      const box = $<HTMLInputElement>(`ld-hist-${id}`)!;
+      box.checked = false;
+      box.dispatchEvent(new Event("change"));
+    };
+    off("right");
+    expect(strokes("ld-histogram")).not.toContain(color.right);
+    expect(strokes("ld-histogram")).toContain(color.all);
+    expect(strokes("ld-histogram")).toContain(color.left);
+    off("all");
+    off("left");
+    expect(texts("ld-histogram").join()).toContain("表示する分布がありません");
+    for (const c of Object.values(color)) expect(strokes("ld-histogram")).not.toContain(c);
+    // 別の描画（モードの切り替え）のあとも、外したチェックは保たれる
+    click("ld-view-mode-gas");
+    expect($<HTMLInputElement>("ld-hist-right")!.checked).toBe(false);
+  });
+
+  it("肺野: 既定は 3 等分。中の上端・下端を Ax の位置で指定すると表が変わり、逆の指定は理由を出して断る。3 等分に戻せる", { timeout: 60000 }, async () => {
+    const f = fakeHost();
+    await analyzeWithColor(f);
+    expect($("ld-zones")!.textContent).toContain("3 等分（既定）");
+    expect($<HTMLButtonElement>("ld-zone-reset")!.disabled).toBe(true);
+    const names = ["右 上肺野", "右 中肺野", "右 下肺野"];
+    const def = names.map(volumeOf);
+    expect(def.every((v) => v > 0)).toBe(true);
+    // ファントムの肺は 3 つの肺野にほぼ 3 等分で入る（容積は円体で端が細いので上下は小さく中が大きい）
+    expect(def[1]).toBeGreaterThan(def[0]!);
+
+    click("ld-zone-top-ax");
+    await done();
+    expect($("ld-zones")!.textContent).toContain("利用者が指定");
+    const top = names.map(volumeOf);
+    expect(top[1]).not.toBe(def[1]);
+    expect(top.reduce((a, b) => a + b, 0)).toBeCloseTo(def.reduce((a, b) => a + b, 0), 6); // 足すと右肺全体のまま
+    expect($<HTMLButtonElement>("ld-zone-reset")!.disabled).toBe(false);
+
+    // 中の下端を、いまの中の上端より頭側へ（逆）→ 断る。直前の境界のまま
+    const slider = $<HTMLInputElement>("ld-ax-slice")!;
+    slider.value = "120";
+    slider.dispatchEvent(new Event("input"));
+    click("ld-zone-bottom-ax");
+    await done();
+    expect(status()).toContain("境界が逆");
+    expect(names.map(volumeOf)).toEqual(top);
+
+    click("ld-zone-reset");
+    await done();
+    expect($("ld-zones")!.textContent).toContain("3 等分（既定）");
+    expect(names.map(volumeOf)).toEqual(def);
+  });
+
+  it("VR（自前の 3D）: 既定のまま低吸収域と肺の殻が描かれ、向きのボタン・ドラッグ・殻のチェックで画像が変わる。本体の 3D 表示は使わない", { timeout: 60000 }, async () => {
+    const f = fakeHost();
+    await analyzeWithColor(f);
+    expect((f.host as unknown as Record<string, unknown>).mountVolumeView).toBeUndefined();
+    await vi.waitFor(() => expect(pixels("ld-vr")?.some((v, i) => i % 4 !== 3 && v > 20)).toBe(true));
+    const front = pixels("ld-vr");
+    expect(front.length).toBe(320 * 320 * 4);
+    expect($("ld-vr-message")!.textContent).toBe("");
+    const wait = () => new Promise((r) => setTimeout(r, 60));
+    click("ld-vr-view-top");
+    await wait();
+    expect(same(front, pixels("ld-vr"))).toBe(false);
+    click("ld-vr-view-front");
+    await wait();
+    expect(same(front, pixels("ld-vr"))).toBe(true); // 戻すと同じ画像
+    // 殻を消すと、肺の形（灰青）の画素が消え、低吸収域（黄）だけが残る
+    const shell = $<HTMLInputElement>("ld-vr-shell")!;
+    shell.checked = false;
+    shell.dispatchEvent(new Event("change"));
+    await wait();
+    const bare = pixels("ld-vr");
+    expect(same(front, bare)).toBe(false);
+    let bluish = 0;
+    for (let q = 0; q < bare.length; q += 4) if (bare[q + 2]! > bare[q]! && bare[q + 2]! > 20) bluish++;
+    expect(bluish).toBe(0);
+    shell.checked = true;
+    shell.dispatchEvent(new Event("change"));
+    // ドラッグ（左右）で向きが変わり、離すと全解像度で描き直される
+    const cv = $("ld-vr")!;
+    cv.dispatchEvent(new MouseEvent("pointerdown", { clientX: 10, clientY: 10, bubbles: true }));
+    cv.dispatchEvent(new MouseEvent("pointermove", { clientX: 90, clientY: 10, bubbles: true }));
+    await wait();
+    expect(pixels("ld-vr").length).toBe(160 * 160 * 4);
+    cv.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+    await wait();
+    expect(pixels("ld-vr").length).toBe(320 * 320 * 4);
+    expect(same(front, pixels("ld-vr"))).toBe(false);
+    // 画面を作り直しても向きは保たれる（モード切り替えで消えない）
+    const rotated = pixels("ld-vr");
+    click("ld-view-mode-gas");
+    await wait();
+    expect(same(rotated, pixels("ld-vr"))).toBe(true);
   });
 
   it("CT の RescaleType が空（LIDC など）でも HU として解析できる。校正が無い（raw）ものは断る", async () => {

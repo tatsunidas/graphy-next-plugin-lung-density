@@ -81,7 +81,6 @@ function sample(): Report & { data: Float32Array; labels: Uint8Array } {
     conditions: { ...EMPTY_CONDITIONS, kernel: "B31f" },
     warnings: [],
     tracheaAir: tracheaAir(p.data, r.labels, p.grid),
-    levels: [],
   };
 }
 

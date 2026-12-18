@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeDensity, sliceStats } from "../src/core/indices";
+import { computeDensity } from "../src/core/indices";
 import { L } from "../src/core/labels";
 import type { Grid } from "../src/core/grid";
 
@@ -54,27 +54,51 @@ describe("computeDensity", () => {
     expect(Array.from(r.histogram)).toEqual(Array.from(r.histogram, (_, i) => r.sideHistograms.right[i]! + r.sideHistograms.left[i]!));
   });
 
-  it("目印があれば、上 = 上端〜分岐部、分岐部〜下端の半分より上が中・下が下（左右で共通）", () => {
-    // z = 2k [mm]（k=0..8、頭側が大きい）。上端 z=16、分岐部 z=10、下端 z=0 → 中と下の境は z=5
-    const bounds = { slices: { top: 8, carina: 5, bottom: 0 }, z: { top: 16, carina: 10, bottom: 0 } };
-    const { data, labels } = build((p) => (Math.floor(p / 100) >= 5 ? -980 : -850)); // k>=5（z>=10）だけ低吸収
-    const r = computeDensity(data, labels, grid, undefined, bounds);
-    expect(r.zoneBasis).toBe("landmarks");
+  it("既定は、両肺の上端〜下端の高さの 3 等分（左右で共通）", () => {
+    // z = 2k [mm]（k=0..8）。端のスライスの厚み（2 mm）の半分を足して z=-1〜17 → 3 等分の境は z=5 と z=11
+    const { data, labels } = build(() => -850);
+    const r = computeDensity(data, labels, grid);
+    expect(r.zones).toEqual({ upperMidMm: 11, midLowerMm: 5, source: "thirds" });
     const by = new Map(r.regions.map((x) => [x.id, x]));
-    // 上: k=5..8（4 枚）、中: z=6,8 → k=3,4（2 枚）、下: k=0..2（3 枚）。右肺は 5 列
+    for (const side of ["right", "left"]) for (const zone of ["upper", "middle", "lower"]) expect(by.get(`${side}-${zone}`)!.voxels).toBe(3 * 50);
+  });
+
+  it("利用者が指定した境界で割り当てが変わる（上: z>=9 の 4 枚、中: z 3〜9 の 3 枚、下: 2 枚）", () => {
+    const { data, labels } = build((p) => (Math.floor(p / 100) >= 5 ? -980 : -850)); // k>=5（z>=10）だけ低吸収
+    const r = computeDensity(data, labels, grid, undefined, { upperMidMm: 9, midLowerMm: 3, source: "manual" });
+    expect(r.zones!.source).toBe("manual");
+    const by = new Map(r.regions.map((x) => [x.id, x]));
     expect(by.get("right-upper")!.voxels).toBe(4 * 50);
-    expect(by.get("right-middle")!.voxels).toBe(2 * 50);
-    expect(by.get("right-lower")!.voxels).toBe(3 * 50);
+    expect(by.get("right-middle")!.voxels).toBe(3 * 50);
+    expect(by.get("right-lower")!.voxels).toBe(2 * 50);
     expect(by.get("left-upper")!.voxels).toBe(4 * 50);
     expect(by.get("right-upper")!.laaPercent).toBe(100);
     expect(by.get("right-middle")!.laaPercent).toBe(0);
   });
 
-  it("分岐部が無ければ、各肺の高さの 3 等分に戻る（黙って別の境界にしない）", () => {
+  it("片方の肺が縮んでも（無気肺）、境界は両肺の上端〜下端のままで、縮んだ肺の上肺野は空になる", () => {
     const { data, labels } = build(() => -850);
-    const r = computeDensity(data, labels, grid, undefined, null);
-    expect(r.zoneBasis).toBe("thirds");
-    expect(new Map(r.regions.map((x) => [x.id, x])).get("right-upper")!.voxels).toBe(3 * 50);
+    // 左肺（i>=5）を k=3..5 だけにする。右肺は全 9 枚
+    for (let p = 0; p < N; p++) {
+      const k = Math.floor(p / 100);
+      if (p % 10 >= 5 && (k < 3 || k > 5)) labels[p] = 0;
+    }
+    const r = computeDensity(data, labels, grid);
+    expect(r.zones).toEqual({ upperMidMm: 11, midLowerMm: 5, source: "thirds" });
+    const by = new Map(r.regions.map((x) => [x.id, x]));
+    expect(by.get("left-upper")).toBeUndefined();
+    expect(by.get("left-lower")).toBeUndefined();
+    expect(by.get("left-middle")!.voxels).toBe(3 * 50);
+    expect(by.get("right-upper")!.voxels).toBe(3 * 50);
+  });
+
+  it("境界の順序が逆なら計算しない（黙って別の境界にしない）", () => {
+    const { data, labels } = build(() => -850);
+    expect(() => computeDensity(data, labels, grid, undefined, { upperMidMm: 3, midLowerMm: 9, source: "manual" })).toThrow("zone-order");
+  });
+
+  it("肺が無ければ境界は null", () => {
+    expect(computeDensity(new Float32Array(N), new Uint8Array(N), grid).zones).toBeNull();
   });
 
   it("気道のラベルは肺に数えない", () => {
@@ -82,13 +106,5 @@ describe("computeDensity", () => {
     labels.fill(L.AIRWAY, 0, 100);
     labels.fill(L.TRACHEA, 100, 200);
     expect(computeDensity(data, labels, grid).regions[0]!.voxels).toBe(700);
-  });
-
-  it("1 断面の面積", () => {
-    const { data, labels } = build((p) => (p % 100 < 20 ? -980 : -850));
-    const s = sliceStats(data, labels, grid, 0, { hu: -950, operator: "<" }, 1);
-    expect(s.total.lungAreaCm2).toBeCloseTo(1, 10);
-    expect(s.total.laaPercent).toBeCloseTo(20, 10);
-    expect(s.right.lungAreaCm2 + s.left.lungAreaCm2).toBeCloseTo(1, 10);
   });
 });

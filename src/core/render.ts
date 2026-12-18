@@ -2,7 +2,6 @@
 import { type Grid } from "./grid";
 import type { Threshold } from "./indices";
 import { isLung } from "./labels";
-import type { Projection } from "./mip";
 
 /** 肺野条件の表示（WL −600 / WW 1500）。 */
 const WINDOW_LOW = -1350;
@@ -52,7 +51,7 @@ export const gasFraction = (hu: number): number => hu / -1000;
 export const grayOf = (hu: number): number => Math.max(0, Math.min(255, ((hu - WINDOW_LOW) / WINDOW_WIDTH) * 255));
 
 /**
- * 1 画素の色。`base` は下地の濃淡に使う CT 値、`low` は色に使う CT 値（断面では同じ値。MIP では線上の最小値）。
+ * 1 画素の色。`base` は下地の濃淡に使う CT 値、`low` は色に使う CT 値（断面では同じ値）。
  * `inside` が偽（肺の外）なら濃淡だけ。
  */
 export function shade(mode: ViewMode, base: number, low: number, inside: boolean, alpha: number, threshold: Threshold | null): Rgb {
@@ -101,25 +100,6 @@ export function renderSlice(
       out[o + 2] = c[2];
       out[o + 3] = 255;
     }
-  }
-  return out;
-}
-
-export const MARK_COLOR: Rgb = [80, 220, 255];
-
-/** MIP の画像。下地は線上の最大の CT 値、色は最小の CT 値。肺の外は黒。`markRow` はその行に細い線を引く（Ax の高さ）。 */
-export function renderMip(pr: Projection, mode: ViewMode, alpha: number, threshold: Threshold | null, markRow: number | null = null): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(pr.width * pr.height * 4);
-  const effective: ViewMode = mode === "laa" && threshold === null ? "plain" : mode;
-  for (let q = 0; q < pr.width * pr.height; q++) {
-    const o = q * 4;
-    out[o + 3] = 255;
-    const mark = markRow !== null && Math.floor(q / pr.width) === markRow;
-    const c = mark ? MARK_COLOR : pr.has[q] ? shade(effective, pr.max[q]!, pr.min[q]!, true, alpha, threshold) : null;
-    if (!c) continue;
-    out[o] = c[0];
-    out[o + 1] = c[1];
-    out[o + 2] = c[2];
   }
   return out;
 }

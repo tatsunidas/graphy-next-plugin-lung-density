@@ -2,17 +2,19 @@ import type { PluginWindowHandle, Viewer2DPluginHost, ViewerTarget } from "../..
 import { TOTALSEG_VERSION } from "../compute/lobes";
 import { warnings } from "../core/conditions";
 import type { Warning } from "../core/conditions";
-import { lungRichestSlice } from "../core/mip";
+import { drawGuides, lungRichestPosition, type Plane, planeAspect, planeMap, type PlaneMap, planeSize, pickPosition, type Position, renderPlane } from "../core/planes";
 import { dicomDate, type PatientInfo, sexLabel } from "../core/patient";
-import { FUSION_STOPS, GAS_STOPS, renderMip, renderSlice, type ViewMode } from "../core/render";
+import { FUSION_STOPS, GAS_STOPS, renderSlice, type ViewMode } from "../core/render";
+import { renderVr3d, VIEW_PRESETS, type View3d } from "../core/volume3d";
+import { withMiddleBottom, withMiddleTop, zoneSliceRanges } from "../core/zones";
 import { mismatches, REGION_NAMES, thresholdText } from "../core/report";
-import { type EnvProblem, guessRole, type LevelName, PLUGIN_VERSION, Refusal, sessionFor } from "../host/session";
+import { type EnvProblem, guessRole, PLUGIN_VERSION, Refusal, sessionFor } from "../host/session";
 import { button, COLORS, el, input, note, row, select, table } from "./dom";
+import { drawHistogram, HIST_COLORS, type HistId } from "./histogram";
 import { flagText, refusalText, stageText, translator, warningText } from "./text";
 
 type Tab = "lungs" | "results" | "compare";
 type Mode = "lobes-orch" | "lobes-ai" | "classic" | "imported";
-type Mip = "cor" | "sagR" | "sagL";
 
 // 0 に丸まる負の値を「-0.0」にしない
 const fmt = (v: number | null | undefined, d = 1) => (v === null || v === undefined ? "—" : v.toFixed(d).replace(/^-(?=[0.]+$)/, ""));
@@ -38,7 +40,6 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
   let usedCompute = false;
   let working = false;
   let env: EnvProblem | null = null;
-  let axK: number | undefined;
   let axMap: { k0: number; dir: 1 | -1 } | null = null;
   let axMapRequested = false;
   let patient: PatientInfo | "error" | null = null;
@@ -47,9 +48,18 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
   const threshold = { ...s.threshold };
   /** 描画のたびに作り直す、キャンバスへの描き込み。Ax のスライダーは Ax に関わるものだけを描き直す。 */
   let painters: (() => void)[] = [];
-  let axPainters: (() => void)[] = [];
-  let mipOwner: unknown = null;
-  const mipImages = new Map<Mip, { key: string; image: ImageData }>();
+  /** 描画のあと（要素が画面に付いてから）に走らせるもの。ヒストグラムの幅の取得と VR の取り付け。 */
+  let afterRender: (() => void)[] = [];
+  const histShown: Record<HistId, boolean> = { all: true, right: true, left: true };
+  let pmOwner: unknown = null;
+  let pmCache: PlaneMap | null = null;
+  // VR（自前の 3D 描画）: キャンバスは描画のたびに作り直さず使い回す。向きと殻の表示は画面を作り直しても保つ
+  const vrView: View3d = { ...VIEW_PRESETS.front };
+  let vrShell = true;
+  let vrDragging = false;
+  let vrFrame = 0;
+  const vrCanvas = el("canvas", { testid: "ld-vr", style: "display:block;width:100%;height:100%;background:#000;cursor:grab;touch-action:none" });
+  const vrMessage = el("div", { testid: "ld-vr-message", style: `position:absolute;left:8px;right:8px;top:24px;font-size:12px;color:${COLORS.muted};pointer-events:none` });
 
   const status = el("div", { testid: "ld-status", style: `font-size:12px;color:${COLORS.muted};min-height:18px` });
   const bar = el("progress", { testid: "ld-progress", max: 1, value: 0, style: "width:180px;display:none" });
@@ -130,8 +140,6 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       else await session.importMasks(roles, progress);
       await session.measure(threshold, progress);
       if (!s.conditionsRead) await session.loadConditions().catch(() => {});
-      axK = undefined;
-      mipImages.clear();
       tab = "results";
     });
 
@@ -151,7 +159,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
   const stackNo = (k: number) => (axMap ? (k - axMap.k0) * axMap.dir : k) + 1;
   const kOfNo = (n: number) => (axMap ? axMap.k0 + (n - 1) * axMap.dir : n - 1);
 
-  function ensureAx(): number | undefined {
+  function ensurePos(): Position | undefined {
     if (!ready()) return undefined;
     if (!axMapRequested) {
       axMapRequested = true;
@@ -162,8 +170,20 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
         axMap = { k0: 0, dir: 1 };
       });
     }
-    return (axK ??= s.levels.middle ?? lungRichestSlice(s.labels!, s.volume!));
+    return (s.position ??= lungRichestPosition(s.labels!, s.volume!));
   }
+  const ensureAx = (): number | undefined => ensurePos()?.k;
+  const mapOf = (v: NonNullable<typeof s.volume>): PlaneMap => {
+    if (pmOwner !== v) {
+      pmOwner = v;
+      pmCache = planeMap(v);
+    }
+    return pmCache!;
+  };
+  const setPosition = (p: Position) => {
+    s.position = p;
+    repaint();
+  };
 
   function canvasFor(width: number, height: number, aspect = 1, testid?: string): HTMLCanvasElement {
     return el("canvas", { testid, width, height, style: `width:100%;height:auto;aspect-ratio:${width}/${height * aspect};background:#000;display:block` });
@@ -179,61 +199,156 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     ctx.putImageData(image, 0, 0);
   }
 
-  function paintMip(canvas: HTMLCanvasElement, name: Mip): void {
+  function paintPlane(canvas: HTMLCanvasElement, plane: Plane): void {
     const ctx = canvas.getContext("2d");
-    const mips = s.mips;
-    if (!ctx || !mips || !ready() || axK === undefined) return;
-    if (mipOwner !== mips) {
-      mipImages.clear();
-      mipOwner = mips;
-    }
-    const pr = mips[name];
-    const key = `${view}:${alpha}:${s.threshold.operator}${s.threshold.hu}`;
-    let cached = mipImages.get(name);
-    if (!cached || cached.key !== key) {
-      const image = ctx.createImageData(pr.width, pr.height);
-      image.data.set(renderMip(pr, view, alpha, s.threshold, null));
-      cached = { key, image };
-      mipImages.set(name, cached);
-    }
-    ctx.putImageData(cached.image, 0, 0);
-    ctx.fillStyle = "rgb(80,220,255)";
-    ctx.fillRect(0, mips.rowOfK[axK]!, pr.width, 1);
+    const pos = ensurePos();
+    if (!ctx || !pos || !ready()) return;
+    const v = s.volume!;
+    const index = plane === "ax" ? pos.k : plane === "cor" ? pos.j : pos.i;
+    const img = renderPlane(v.data, s.labels!, v, plane, index, s.threshold, view === "outline" ? "plain" : view, alpha);
+    const image = ctx.createImageData(img.width, img.height);
+    image.data.set(img.rgba);
+    ctx.putImageData(image, 0, 0);
+    drawGuides(ctx, mapOf(v), plane, pos, s.density?.zones ?? null, 1, 1, img.width, img.height);
   }
 
   const repaint = () => painters.forEach((p) => p());
-  const repaintAx = () => axPainters.forEach((p) => p());
 
-  /** Ax（スライス送り）。`m` が表示のモード。 */
+  /** Ax（スライス送り）だけの画像。① 抽出で肺の輪郭を確かめるのに使う。 */
   function axBlock(m: () => ViewMode): Node {
-    const k = ensureAx();
+    const pos = ensurePos();
     const v = s.volume;
-    if (k === undefined || !v) return note(t("画像はまだありません。", "No image yet."));
+    if (!pos || !v) return note(t("画像はまだありません。", "No image yet."));
     const [nx, ny] = v.dims;
     const canvas = canvasFor(nx, ny, v.spacing[1] / v.spacing[0], "ld-ax");
-    const label = el("span", { testid: "ld-ax-label", textContent: `${stackNo(k)} / ${v.dims[2]}`, style: "min-width:64px;text-align:right" });
-    const slider = input({ type: "range", testid: "ld-ax-slice", min: "1", max: String(v.dims[2]), value: String(stackNo(k)), style: "flex:1;padding:0" });
+    const label = el("span", { testid: "ld-ax-label", textContent: `${stackNo(pos.k)} / ${v.dims[2]}`, style: "min-width:64px;text-align:right" });
+    const slider = input({ type: "range", testid: "ld-ax-slice", min: "1", max: String(v.dims[2]), value: String(stackNo(pos.k)), style: "flex:1;padding:0" });
     slider.oninput = () => {
-      axK = Math.max(0, Math.min(v.dims[2] - 1, kOfNo(Number(slider.value))));
-      label.textContent = `${stackNo(axK)} / ${v.dims[2]}`;
-      repaintAx();
+      const k = Math.max(0, Math.min(v.dims[2] - 1, kOfNo(Number(slider.value))));
+      label.textContent = `${stackNo(k)} / ${v.dims[2]}`;
+      setPosition({ ...ensurePos()!, k });
     };
-    const draw = () => paintSlice(canvas, axK!, m());
-    painters.push(draw);
-    axPainters.push(draw);
+    painters.push(() => paintSlice(canvas, ensurePos()!.k, m()));
     return el("div", { style: "display:flex;flex-direction:column;gap:4px;min-width:0" },
       el("div", { style: "position:relative" }, canvas, el("span", { textContent: "Ax", style: "position:absolute;left:6px;top:4px;color:#fff;font-size:11px;text-shadow:0 0 3px #000" })),
       row(t("スライス", "Slice"), slider, label));
   }
 
-  function mipBlock(name: Mip, caption: string, testid: string): Node {
-    const pr = s.mips?.[name];
-    if (!pr) return note(t("MIP はまだありません。", "No MIP yet."));
-    const canvas = canvasFor(pr.width, pr.height, pr.aspect, testid);
-    const draw = () => paintMip(canvas, name);
-    painters.push(draw);
-    axPainters.push(draw); // Ax の高さの線を引き直す
-    return el("div", { style: "position:relative;min-width:0" }, canvas, el("span", { textContent: caption, style: "position:absolute;left:6px;top:4px;color:#fff;font-size:11px;text-shadow:0 0 3px #000" }));
+  /** MPR の 1 面。クリックとスライダーで、3 面共通の位置を動かす。 */
+  function planeBlock(plane: Plane, caption: string, testid: string): Node {
+    const v = s.volume!;
+    const pm = mapOf(v);
+    const size = planeSize(pm, plane);
+    const canvas = canvasFor(size.width, size.height, planeAspect(v, plane), testid);
+    canvas.style.cursor = "crosshair";
+    canvas.onclick = (e) => {
+      const r = canvas.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      setPosition(pickPosition(pm, plane, ((e.clientX - r.left) / r.width) * size.width, ((e.clientY - r.top) / r.height) * size.height, ensurePos()!));
+    };
+    const count = plane === "ax" ? pm.nz : plane === "cor" ? pm.ny : pm.nx;
+    const valueOf = (p: Position) => (plane === "ax" ? stackNo(p.k) : plane === "cor" ? p.j + 1 : p.i + 1);
+    const label = el("span", { testid: `${testid}-label`, style: "min-width:64px;text-align:right" });
+    const slider = input({ type: "range", testid: `${testid}-slice`, min: "1", max: String(count), style: "flex:1;padding:0" });
+    slider.oninput = () => {
+      const n = Number(slider.value);
+      const now = ensurePos()!;
+      setPosition(plane === "ax" ? { ...now, k: Math.max(0, Math.min(pm.nz - 1, kOfNo(n))) } : plane === "cor" ? { ...now, j: n - 1 } : { ...now, i: n - 1 });
+    };
+    painters.push(() => {
+      paintPlane(canvas, plane);
+      const p = ensurePos()!;
+      slider.value = String(valueOf(p));
+      label.textContent = `${valueOf(p)} / ${count}`;
+    });
+    return el("div", { style: "display:flex;flex-direction:column;gap:4px;min-width:0" },
+      el("div", { style: "position:relative" }, canvas, el("span", { textContent: caption, style: "position:absolute;left:6px;top:4px;color:#fff;font-size:11px;text-shadow:0 0 3px #000" })),
+      row(slider, label));
+  }
+
+  /** VR の描画。肺のマスクの内側だけ。殻は灰青、低吸収域は黄。ドラッグ中は半分の解像度。 */
+  const VR_SIZE = 320;
+  function paintVr(): void {
+    const vol = session.vr3d();
+    if (!vol) {
+      vrMessage.textContent = t("肺が見つからないため、3D 表示はありません。", "No lung was found, so there is no 3D view.");
+      return;
+    }
+    vrMessage.textContent = "";
+    const ctx = vrCanvas.getContext("2d");
+    if (!ctx) return;
+    const size = vrDragging ? VR_SIZE / 2 : VR_SIZE;
+    vrCanvas.width = size;
+    vrCanvas.height = size;
+    const img = ctx.createImageData(size, size);
+    img.data.set(renderVr3d(vol, vrView, size, size, { shell: vrShell }));
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function scheduleVr(): void {
+    if (vrFrame) return;
+    const run = () => {
+      vrFrame = 0;
+      paintVr();
+    };
+    vrFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run) : (setTimeout(run, 0) as unknown as number);
+  }
+
+  /** ドラッグで回す（左右 = 患者の長軸まわり、上下 = 見下ろす角）。 */
+  vrCanvas.addEventListener("pointerdown", (e: PointerEvent) => {
+    vrDragging = true;
+    vrCanvas.style.cursor = "grabbing";
+    vrCanvas.setPointerCapture?.(e.pointerId);
+    let x = e.clientX;
+    let y = e.clientY;
+    const move = (m: PointerEvent) => {
+      vrView.yaw += (m.clientX - x) * 0.012;
+      vrView.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, vrView.pitch + (m.clientY - y) * 0.012));
+      x = m.clientX;
+      y = m.clientY;
+      scheduleVr();
+    };
+    const up = () => {
+      vrCanvas.removeEventListener("pointermove", move);
+      vrCanvas.removeEventListener("pointerup", up);
+      vrCanvas.removeEventListener("pointercancel", up);
+      vrDragging = false;
+      vrCanvas.style.cursor = "grab";
+      scheduleVr();
+    };
+    vrCanvas.addEventListener("pointermove", move);
+    vrCanvas.addEventListener("pointerup", up);
+    vrCanvas.addEventListener("pointercancel", up);
+  });
+
+  /** VR: プラグイン自身が描く 3D。肺の殻と、その中の低吸収域（黄）。表示用で、測定値ではない。 */
+  function vrBlock(): Node {
+    const names: [keyof typeof VIEW_PRESETS, string, string][] = [["front", "前", "Front"], ["back", "後", "Back"], ["right", "右", "Right"], ["left", "左", "Left"], ["top", "上", "Top"]];
+    const buttons = names.map(([key, ja, en]) => button(t(ja, en), `ld-vr-view-${key}`, () => {
+      Object.assign(vrView, VIEW_PRESETS[key]);
+      scheduleVr();
+    }));
+    const shell = input({ type: "checkbox", testid: "ld-vr-shell", checked: vrShell });
+    shell.onchange = () => {
+      vrShell = shell.checked;
+      scheduleVr();
+    };
+    afterRender.push(() => setTimeout(paintVr, 0));
+    return el("div", { style: "display:flex;flex-direction:column;gap:4px;min-width:0" },
+      el("div", { style: "position:relative;width:100%;aspect-ratio:1/1;background:#000;overflow:hidden" }, vrCanvas, vrMessage,
+        el("span", { textContent: "VR", style: "position:absolute;left:6px;top:4px;color:#fff;font-size:11px;text-shadow:0 0 3px #000;pointer-events:none" })),
+      row(...buttons, el("label", { style: "display:inline-flex;gap:4px;align-items:center;cursor:pointer" }, shell, t("肺の殻", "Lung shell"))),
+      note(t("黄 = 低吸収域（濃いほど多い）。ドラッグで回転。表示用で、測定値ではありません。", "Yellow = low-attenuation areas (denser = more). Drag to rotate. For display; not a measurement.")));
+  }
+
+  function mprBlock(): Node {
+    const pos = ensurePos();
+    if (!pos || !s.volume) return note(t("画像はまだありません。", "No image yet."));
+    return el("div", { testid: "ld-mpr", style: "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:start" },
+      planeBlock("ax", "Ax", "ld-ax"),
+      planeBlock("cor", "Cor", "ld-cor"),
+      planeBlock("sag", "Sag", "ld-sag"),
+      vrBlock());
   }
 
   // ---- 左: 撮影条件と設定 ------------------------------------------------------
@@ -418,26 +533,44 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     return out.filter((n): n is Node => n !== null);
   }
 
-  function histogram(): Node {
+  /** 全肺・右肺・左肺の分布を重ねて描く。幅は領域の表と同じ（親の幅）。チェックで表示を切り替える。 */
+  function histogramBlock(): Node[] {
     const d = s.density!;
-    const canvas = el("canvas", { testid: "ld-histogram", width: 540, height: 140, style: `background:${COLORS.panel};align-self:flex-start;flex:none` });
-    const ctx = canvas.getContext("2d");
-    if (ctx) {
-      const lo = -1050;
-      const hi = -500;
-      const bins = d.histogram.slice(lo + 1100, hi + 1100);
-      const max = Math.max(1, ...bins);
-      ctx.fillStyle = COLORS.accent;
-      bins.forEach((n, i) => ctx.fillRect((i / bins.length) * 520, 120 - (n / max) * 110, 520 / bins.length + 0.5, (n / max) * 110));
-      const x = ((d.threshold.hu - lo) / (hi - lo)) * 520;
-      ctx.fillStyle = COLORS.warn;
-      ctx.fillRect(x, 0, 1, 120);
-      ctx.font = "11px sans-serif";
-      ctx.fillText(`${d.threshold.hu} HU`, x + 3, 11);
-      ctx.fillStyle = COLORS.muted;
-      for (let v = -1000; v <= hi; v += 100) ctx.fillText(String(v), ((v - lo) / (hi - lo)) * 520 - 12, 135);
-    }
-    return canvas;
+    const HEIGHT = 170;
+    const all: { id: HistId; label: string; hist: ArrayLike<number> }[] = [
+      { id: "all", label: t("両肺", "Both lungs"), hist: d.histogram },
+      { id: "right", label: t("右肺", "Right lung"), hist: d.sideHistograms.right },
+      { id: "left", label: t("左肺", "Left lung"), hist: d.sideHistograms.left },
+    ];
+    const canvas = el("canvas", { testid: "ld-histogram", style: `display:block;width:100%;height:${HEIGHT}px;background:${COLORS.panel}` });
+    const draw = () => {
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const w = canvas.clientWidth || 540;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(HEIGHT * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawHistogram(ctx, w, HEIGHT, all.filter((x) => histShown[x.id]), d.threshold.hu, t("表示する分布がありません（チェックを入れてください）", "No distribution is shown (tick a box)."));
+    };
+    const checks = all.map((x) => {
+      const box = input({ type: "checkbox", testid: `ld-hist-${x.id}`, checked: histShown[x.id] });
+      box.onchange = () => {
+        histShown[x.id] = box.checked;
+        draw();
+      };
+      return el("label", { style: "display:inline-flex;gap:4px;align-items:center;cursor:pointer" }, box, el("span", { textContent: "━", style: `color:${HIST_COLORS[x.id]};font-weight:bold` }), x.label);
+    });
+    afterRender.push(() => {
+      draw();
+      if (typeof ResizeObserver !== "undefined") new ResizeObserver(draw).observe(canvas);
+    });
+    return [
+      el("div", { textContent: t("CT 値の分布", "HU distribution"), style: "font-weight:bold;margin-top:6px" }),
+      row(...checks),
+      canvas,
+      note(t("縦軸は系列ごとの最大で揃えた相対値（左右の容積の差に関係なく形を比べます）。黄色の線はしきい値。", "The vertical axis is relative to each series' own maximum (shapes can be compared regardless of volume). The yellow line is the threshold.")),
+    ];
   }
 
   // ---- 中央 ② 結果 ----------------------------------------------------------
@@ -449,7 +582,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     const groups: [string, string[]][] = [
       [t("全体", "Whole"), ["all", "right", "left"]],
       [t("肺葉", "Lobes"), ["RUL", "RML", "RLL", "LUL", "LLL"]],
-      [d.zoneBasis === "landmarks" ? t("肺野（上 = 肺の上端〜分岐部、残りを半分で中・下）", "Zones (upper = lung top to carina; the rest halved into middle and lower)") : t("肺野（分岐部が無いので、各肺の高さを 3 等分）", "Zones (no carina: height thirds of each lung)"), ["right-upper", "right-middle", "right-lower", "left-upper", "left-middle", "left-lower"]],
+      [d.zones?.source === "manual" ? t("肺野（利用者が境界を指定）", "Zones (boundaries set manually)") : t("肺野（両肺の上端〜下端の高さを 3 等分）", "Zones (equal thirds of the craniocaudal extent of both lungs)"), ["right-upper", "right-middle", "right-lower", "left-upper", "left-middle", "left-lower"]],
     ];
     const cell = `border:1px solid ${COLORS.line};padding:2px 8px`;
     const head = [t("領域", "Region"), t("容積 (mL)", "Volume (mL)"), t("低吸収域 (mL)", "LAA (mL)"), `LAA% (${thresholdText(d.threshold)})`, "Perc15 (HU)", "Perc1 (HU)", t("平均 (HU)", "Mean (HU)"), t("Gas Fraction 平均", "Mean Gas Fraction")];
@@ -482,80 +615,49 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       ? el("span", { testid: "ld-legend", style: `display:inline-flex;gap:6px;align-items:center;font-size:11px;color:${COLORS.muted}` },
         legend.left, el("span", { style: `display:inline-block;width:150px;height:10px;background:${legend.gradient}` }), `${legend.right}${view === "gas" ? t("（単位なし）", " (unitless)") : ""}`)
       : view === "laa"
-        ? el("span", { style: `font-size:11px;color:${COLORS.muted}` }, el("span", { textContent: "■ ", style: "color:#ffbe00" }), `${thresholdText(s.threshold)}${t("（MIP は線上に 1 つでもある所）", " (MIPs: any voxel on the ray)")}`)
+        ? el("span", { style: `font-size:11px;color:${COLORS.muted}` }, el("span", { textContent: "■ ", style: "color:#ffbe00" }), `${thresholdText(s.threshold)}`)
         : null;
     return row(group, bar);
   };
 
-  function levelsBlock(): Node[] {
-    const names: Record<LevelName, [string, string]> = {
-      upper: [t("上（肺の上端。左右の高い方）", "Upper (lung top, the higher of the two)"), t("上肺野", "Upper zone")],
-      middle: [t("中（気管分岐部）", "Middle (carina)"), t("中肺野", "Middle zone")],
-      lower: [t("下（肺の下端。左右の低い方。横隔膜近くは部分容積の影響を受ける）", "Lower (lung bottom, the lower of the two; partial volume near the diaphragm)"), t("下肺野", "Lower zone")],
+  /** 肺野（上・中・下）の境界。既定は 3 等分。中の上端・下端を、Ax の位置か本体の表示中の断面で指定できる。 */
+  function zonesBlock(): Node[] {
+    const d = s.density!;
+    const v = s.volume;
+    if (!d.zones || !v) return [];
+    const ranges = zoneSliceRanges(v, d.zones);
+    const span = (r: [number, number] | null) => {
+      if (!r) return t("なし", "none");
+      const a = stackNo(r[0]);
+      const b = stackNo(r[1]);
+      return `${Math.min(a, b)}–${Math.max(a, b)}`;
     };
-    const holder = el("div", { testid: "ld-level-table" });
-    const cells = new Map<LevelName, { no: HTMLElement; r: HTMLElement; l: HTMLElement; all: HTMLElement }>();
-    void session.levelRows().then((rows) => {
-      for (const r of rows) {
-        const c = cells.get(r.level);
-        if (!c) continue;
-        c.no.textContent = `${t("画像番号", "Image")} ${r.sliceNumber}`;
-        c.r.textContent = fmt(r.right.laaPercent);
-        c.l.textContent = fmt(r.left.laaPercent);
-        c.all.textContent = fmt(r.total.laaPercent);
-      }
-      holder.replaceChildren(
-        table(
-          "ld-levels",
-          [t("断面", "Level"), t("画像番号", "Image"), t("右 LAA%", "R LAA%"), t("左 LAA%", "L LAA%"), t("計 LAA%", "Total LAA%"), t("肺野 (cm²)", "Lung (cm²)"), t("低吸収域 (cm²)", "LAA (cm²)")],
-          rows.map((r) => [names[r.level][0], String(r.sliceNumber), fmt(r.right.laaPercent), fmt(r.left.laaPercent), fmt(r.total.laaPercent), fmt(r.total.lungAreaCm2), fmt(r.total.laaAreaCm2)]),
-        ),
-      );
-    }).catch((e) => say(e instanceof Refusal ? refusalText(t, e.code, e.message) : String(e), true));
-
-    const big = (value: HTMLElement, label: string) =>
-      el("span", { style: `flex:1;background:${COLORS.bg};border:1px solid ${COLORS.line};border-radius:4px;padding:1px 6px;text-align:center;font-size:11px;color:${COLORS.muted}` }, label, value);
-    const card = (level: LevelName): Node => {
-      const k = s.levels[level];
-      const no = el("div", { textContent: k === undefined ? "" : `${t("画像番号", "Image")} …`, style: `color:${COLORS.muted};font-size:11px` });
-      const r = el("b", { textContent: "—", style: "display:block;font-size:16px;color:#fff" });
-      const l = el("b", { textContent: "—", style: "display:block;font-size:16px;color:#fff" });
-      const all = el("b", { textContent: "—", style: "display:block;font-size:16px;color:#fff" });
-      cells.set(level, { no, r, l, all });
-      let picture: Node = note(t("未指定", "not set"));
-      if (k !== undefined) {
-        const v = s.volume!;
-        const canvas = canvasFor(v.dims[0], v.dims[1], v.spacing[1] / v.spacing[0]);
-        painters.push(() => paintSlice(canvas, k, view === "outline" ? "plain" : view));
-        picture = canvas;
-      }
-      const useAx = button(t("上の Ax の断面にする", "Use the Ax slice"), `ld-level-use-ax-${level}`, () => {
-        s.levels[level] = ensureAx();
-        render();
+    const how = d.zones.source === "manual" ? t("利用者が指定", "set manually") : t("両肺の上端〜下端の高さの 3 等分（既定）", "equal thirds of the craniocaudal extent of both lungs (default)");
+    const apply = (b: ReturnType<typeof withMiddleTop> | null) => run(t("計算しています", "Computing"), async (progress) => void (await session.setZones(b, progress)));
+    const zones = d.zones;
+    const atAx = (fn: typeof withMiddleTop) => () => void apply(fn(v, zones, ensureAx()!));
+    const atViewer = (fn: typeof withMiddleTop) => () =>
+      void run(t("読み込んでいます", "Reading"), async (progress) => {
+        const k = (await session.currentSlice()).k;
+        await session.setZones(fn(v, zones, k), progress);
       });
-      const useViewer = button(t("本体の表示中の断面にする", "Use the viewer slice"), `ld-set-${level}`, () =>
-        void run(t("読み込んでいます", "Reading"), async () => {
-          s.levels[level] = (await session.currentSlice()).k;
-        }));
-      return el("div", { style: `flex:1 1 150px;min-width:150px;background:${COLORS.panel};border:1px solid ${COLORS.line};border-radius:6px;padding:6px;display:flex;flex-direction:column;gap:4px` },
-        el("div", { textContent: names[level][1], style: "font-weight:bold" }),
-        note(names[level][0]),
-        picture,
-        no,
-        note(t("低吸収域 %（自動）", "LAA % (automatic)")),
-        el("div", { style: "display:flex;gap:4px" }, big(r, t("右", "R")), big(l, t("左", "L")), big(all, t("計", "All"))),
-        useAx,
-        useViewer,
-      );
-    };
+    const buttons = [
+      button(t("Ax の位置を、中の上端にする", "Set the Ax slice as the top of the middle zone"), "ld-zone-top-ax", atAx(withMiddleTop)),
+      button(t("Ax の位置を、中の下端にする", "Set the Ax slice as the bottom of the middle zone"), "ld-zone-bottom-ax", atAx(withMiddleBottom)),
+      button(t("本体の表示中の断面を、中の上端にする", "Set the viewer slice as the top of the middle zone"), "ld-zone-top-viewer", atViewer(withMiddleTop)),
+      button(t("本体の表示中の断面を、中の下端にする", "Set the viewer slice as the bottom of the middle zone"), "ld-zone-bottom-viewer", atViewer(withMiddleBottom)),
+      button(t("3 等分（既定）に戻す", "Reset to equal thirds"), "ld-zone-reset", () => void apply(null)),
+    ];
+    for (const b of buttons) b.disabled = working;
+    buttons[4]!.disabled = working || d.zones.source === "thirds";
     return [
-      el("div", { textContent: t("3 断面（上・中・下の肺野を、左右別に比べる）", "Three levels (upper, middle, lower; right and left)"), style: "font-weight:bold;margin-top:6px" }),
+      el("div", { textContent: t("肺野（上・中・下）の分け方", "How the zones (upper / middle / lower) are divided"), style: "font-weight:bold;margin-top:6px" }),
+      note(`${how}${t("。", ". ")}${t("画像番号", "Image")} — ${t("上", "upper")}: ${span(ranges.upper)} / ${t("中", "middle")}: ${span(ranges.middle)} / ${t("下", "lower")}: ${span(ranges.lower)}`, COLORS.text, "ld-zones"),
+      row(...buttons),
       note(t(
-        "上は肺の上端（左右の高い方）、中は気管分岐部、下は肺の下端（左右の低い方）の断面が自動で入ります。端の断面は肺の面積が小さく、LAA% は参考値です。変えたいときは、上の Ax で断面を選んで「この断面にする」を押してください（本体のビューアで選んでもかまいません）。",
-        "Upper is the lung top (the higher of the two lungs), middle the carina, lower the lung bottom (the lower of the two). The end slices have a small lung area, so their LAA % is for reference. To change one, choose a slice in Ax above and press the button (or from the viewer).",
+        "既定は、両肺を合わせた上端（高い方）から下端（上端から遠い方）までの高さを 3 等分します（容積の 3 等分ではないので、無気肺で肺が縮んでも境界は動きません）。文献の上・中・下肺野（上/中 = 気管分岐部、中/下 = 下肺静脈）とは別の定義です。それらに合わせるときは、その高さの断面を Ax に出して「中の上端」「中の下端」にしてください。",
+        "By default the craniocaudal extent from the higher top to the farther bottom of the two lungs is divided into equal thirds (not volume thirds, so the boundaries do not move when a lung collapses). This differs from the literature zones (upper/middle = carina, middle/lower = inferior pulmonary veins). To match them, show that level in Ax and set it as the top or bottom of the middle zone.",
       )),
-      el("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, card("upper"), card("middle"), card("lower")),
-      holder,
     ];
   }
 
@@ -578,23 +680,19 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
         card(t("Gas Fraction 平均（全肺）", "Mean Gas Fraction (both lungs)"), fmt(all.gasFraction, 3), "", "ld-card-gas")),
       ...confirmBlock(),
       modeButtons(),
-      el("div", { style: "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:start" },
-        axBlock(() => view),
-        mipBlock("cor", t("Cor MIP（両肺）", "Cor MIP (both lungs)"), "ld-mip-cor"),
-        mipBlock("sagR", t("右肺 Sag MIP", "Right lung Sag MIP"), "ld-mip-sag-r"),
-        mipBlock("sagL", t("左肺 Sag MIP", "Left lung Sag MIP"), "ld-mip-sag-l")),
+      mprBlock(),
       note(t(
-        "MIP: 下地は CT 値の最大値投影（血管が見えます）。色は投影の線上の最小の CT 値（Gas Fraction では最大値）。肺のマスクの内側だけを前後・左右の全範囲で投影します。水色の線が Ax の高さです。",
-        "MIP: grey is the maximum-intensity projection (vessels show); colour is the lowest HU on the ray (highest Gas Fraction). Lung mask interior only, full depth. The cyan line is the Ax level.",
-      ), COLORS.muted, "ld-mip-note"),
+        "MPR: Ax・Cor・Sag は同じ位置を通る断面です（水色の線が交点。画像をクリックするか、スライダーで動かします）。色は肺のマスクの内側だけで、点線は肺野（上・中・下）の境界。VR は肺のマスクの内側だけを 3D で表示し、低吸収域（しきい値未満）を色分けします。",
+        "MPR: Ax, Cor and Sag pass through the same point (the cyan lines cross there; click an image or use a slider). Colour is applied inside the lung mask only; dotted lines are the zone boundaries. VR shows the lung mask interior in 3D with the low-attenuation voxels in a separate colour.",
+      ), COLORS.muted, "ld-mpr-note"),
       el("div", { textContent: t("領域ごとの値", "Values by region"), style: "font-weight:bold;margin-top:6px" }),
       regionTable(),
       ...(diff.length ? [note(`${t("上葉と下葉の LAA% の差（上 − 下）", "Upper minus lower lobe LAA%")}: ${diff.join(" / ")}`)] : []),
       ...(d.floorPercent > 1
         ? [note(t(`装置の下限付近（−1024 HU 以下）の画素が ${fmt(d.floorPercent)} % あります。`, `${fmt(d.floorPercent)} % of voxels are at or below -1024 HU.`), COLORS.warn)]
         : []),
-      histogram(),
-      ...levelsBlock(),
+      ...zonesBlock(),
+      ...histogramBlock(),
     ];
   }
 
@@ -648,10 +746,9 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       ),
       row(
         action(t("CSV を保存", "Save CSV"), "ld-out-csv", async () => saved(await session.saveCsv())),
-        action(t("3 断面の画像（PNG）", "Levels figure (PNG)"), "ld-out-png", async () => saved(await session.saveFigure())),
-        action(t("フュージョン画像（PNG）", "Fusion figure (PNG)"), "ld-out-fusion-png", async () => saved(await session.saveFusionFigure(t, view === "outline" ? "fusion" : view, alpha, ensureAx() ?? 0))),
+        action(t("フュージョン画像（PNG）", "Fusion figure (PNG)"), "ld-out-fusion-png", async () => saved(await session.saveFusionFigure(t, view === "outline" ? "fusion" : view, alpha, ensurePos() ?? s.position ?? { i: 0, j: 0, k: 0 }))),
       ),
-      note(t("CSV には患者の名前や ID を入れません。フュージョン画像は、いま選んでいる表示モードと Ax のスライスで、Ax と 3 枚の MIP を並べます。", "The CSV carries no patient name or ID. The fusion figure uses the current display mode and Ax slice.")),
+      note(t("CSV には患者の名前や ID を入れません。フュージョン画像は、いま選んでいる表示モードと MPR の位置で、Ax・Cor・Sag を並べます。", "The CSV carries no patient name or ID. The fusion figure uses the current display mode and Ax slice.")),
       ...reportSection(action),
     );
   }
@@ -713,10 +810,10 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
 
   function render(): void {
     painters = [];
-    axPainters = [];
+    afterRender = [];
     renderHeader();
     left.replaceChildren(conditionsPanel(), settingsPanel());
-    const names: [Tab, string][] = [["lungs", t("① 抽出", "1 Segmentation")], ["results", t("② 結果（3 断面を含む）", "2 Results (with 3 levels)")], ["compare", t("③ 前回比較", "3 Compare")]];
+    const names: [Tab, string][] = [["lungs", t("① 抽出", "1 Segmentation")], ["results", t("② 結果", "2 Results")], ["compare", t("③ 前回比較", "3 Compare")]];
     const tabs = el("div", { style: `display:flex;gap:4px;border-bottom:1px solid ${COLORS.line}` }, ...names.map(([id, label]) => {
       const b = button(label, `ld-tab-${id}`, () => {
         tab = id;
@@ -729,10 +826,14 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     center.replaceChildren(tabs, ...content());
     right.replaceChildren(outputPanel());
     repaint();
+    const later = afterRender;
+    afterRender = [];
+    later.forEach((f) => f());
   }
 
   win.setCloseGuard?.(() => (working ? t("計算の途中です。閉じると結果を受け取れません。", "A computation is running.") : null));
   win.onClose(() => {
+    if (vrFrame && typeof cancelAnimationFrame === "function") cancelAnimationFrame(vrFrame);
     session.cancel();
     if (!usedCompute) return;
     void host.compute.status().then(async (list) => {
