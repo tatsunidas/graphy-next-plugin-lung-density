@@ -204,6 +204,103 @@ describe("画面", () => {
   });
 });
 
+describe("AI オーケストレータ経由の肺葉", () => {
+  const ORCH = [{ pluginId: "vis-ai-orchestrator", compatible: true }];
+  const provenance = { pluginId: "vis-monai", pluginVersion: "0.3.0", contract: "1.0", model: "wholeBody_ct_segmentation", modelVersion: "0.2.9", source: "MONAI Model Zoo" };
+  const okResult = { ok: true, capability: "segmentation.lung-lobes", lobesPresent: ["lung_lower_lobe_right", "lung_lower_lobe_left"], lobesMissing: ["lung_upper_lobe_left", "lung_upper_lobe_right", "lung_middle_lobe_right"], provenance };
+
+  /** ファントムの肺を、左右の下葉のマスクとして ROI マネージャに出す（提供側がやることの代わり）。 */
+  function withOrchestrator(call: (shown: () => void) => Promise<unknown>, list: unknown[] = ORCH) {
+    const f = fakeHost();
+    const p = phantom();
+    const [nx, ny, nz] = p.grid.dims;
+    const half = nx / 2;
+    const maskOf = (side: "right" | "left") => ({
+      cols: nx, rows: ny, voxelCount: 1,
+      slices: Array.from({ length: nz }, (_, k) => {
+        const data = new Uint8Array(nx * ny);
+        for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) if (p.data[(k * ny + y) * nx + x] === -850 && (side === "right") === (x >= half)) data[y * nx + x] = 1;
+        return { sliceIndex: k, sopInstanceUid: null, data };
+      }),
+    });
+    let shownNow = false;
+    const old = { tileId: "t1", segmentationId: "old", segmentIndex: 1, label: "old", segmentLabel: "lung_upper_lobe_left" };
+    const fresh = [
+      { tileId: "t1", segmentationId: "new1", segmentIndex: 1, label: "MONAI wholeBody", segmentLabel: "lung_lower_lobe_right" },
+      { tileId: "t1", segmentationId: "new1", segmentIndex: 2, label: "MONAI wholeBody", segmentLabel: "lung_lower_lobe_left" },
+    ];
+    const loaded: string[] = [];
+    const h = f.host as unknown as Record<string, unknown>;
+    h.listSegments = () => (shownNow ? [old, ...fresh] : [old]);
+    h.loadSegmentMask = async (_t: string, id: string, idx: number) => (loaded.push(id), id === "old" ? maskOf("right") : maskOf(idx === 1 ? "right" : "left"));
+    const callService = vi.fn(async (...args: unknown[]) => call(() => { shownNow = true; }).then((d) => d ?? args));
+    h.plugins = { listServices: async () => list, callService };
+    return { ...f, callService, loaded };
+  }
+
+  it("既定のまま開くと AI オーケストレータの方式が選ばれ、実行すると出所つきで解析できる（今回出た分割だけを使う）", { timeout: 60000 }, async () => {
+    const { host, calls, callService, loaded } = withOrchestrator(async (shown) => (shown(), { ok: true, data: okResult }));
+    activate(host);
+    await vi.waitFor(() => expect($<HTMLInputElement>("ld-mode-lobes-orch")!.checked).toBe(true));
+    click("ld-run");
+    await done();
+    expect(callService).toHaveBeenCalledTimes(1);
+    expect(callService.mock.calls[0]).toEqual(["vis-ai-orchestrator", "run_capability", { capability: "segmentation.lung-lobes" }]);
+    expect(calls.runJob).toBeUndefined(); // 肺プラグイン自身は計算機へ何も送らない
+    expect(loaded).not.toContain("old"); // 呼び出しの前からあったマスクは混ぜない
+    expect(new Set(loaded)).toEqual(new Set(["new1"]));
+    click("ld-tab-lungs");
+    const text = $("ld-body")!.textContent!;
+    expect(text).toContain("vis-monai 0.3.0 via vis-ai-orchestrator");
+    expect(text).toContain("wholeBody_ct_segmentation 0.2.9");
+    expect(text).toContain("lung_upper_lobe_left"); // 欠けた葉の注記
+  });
+
+  it("負例: 提供側が無い・契約違反・取り消し・本体が非対応は理由を出して止まり、別の方法へ切り替えない", async () => {
+    for (const [result, expected] of [
+      [{ ok: true, data: { ok: false, error: "no-provider" } }, "MONAI Bundle 0.3.0"],
+      [{ ok: true, data: { ok: false, error: "contract-violation:organs.voxels" } }, "契約に合わない"],
+      [{ ok: true, data: { ok: false, error: "environment-missing" } }, "画像は送っていません"],
+      [{ ok: true, data: { ok: false, error: "no-endpoint" } }, "計算機を登録してください"],
+      [{ ok: true, data: { ok: false, error: "colab-not-configured" } }, "Colab の設定を確かめてください"],
+      [{ ok: true, data: { ok: false, error: "some-new-error" } }, "some-new-error"],
+      [{ ok: false, error: "cancelled", message: "" }, "取り消しました"],
+      [{ ok: false, error: "permission-denied", message: "" }, "呼べませんでした"],
+      [{ ok: true, data: "garbage" }, "結果を読めません"],
+    ] as const) {
+      forgetStates();
+      document.body.innerHTML = "";
+      const { host, calls } = withOrchestrator(async () => result);
+      activate(host);
+      await vi.waitFor(() => expect($<HTMLInputElement>("ld-mode-lobes-orch")!.checked).toBe(true));
+      click("ld-run");
+      await done();
+      expect(status(), JSON.stringify(result)).toContain(expected);
+      expect(calls.runJob).toBeUndefined();
+      expect($("ld-results") ?? $("ld-chips")!.textContent).toBeTruthy();
+      expect(document.querySelector('[data-testid="ld-mode-lobes-orch"]')).not.toBeNull();
+    }
+  });
+
+  it("オーケストレータが無い本体では既定は従来の方式のまま。選んで実行すると理由を出す", async () => {
+    const { host } = fakeHost();
+    activate(host);
+    await new Promise((r) => setTimeout(r, 20));
+    expect($<HTMLInputElement>("ld-mode-lobes-ai")!.checked).toBe(true);
+    $<HTMLInputElement>("ld-mode-lobes-orch")!.click();
+    click("ld-run");
+    await done();
+    expect(status()).toContain("0.9.0 以降が必要");
+  });
+
+  it("オーケストレータが互換でない（一覧に無い）ときも、既定は従来の方式", async () => {
+    const { host } = withOrchestrator(async () => ({ ok: true, data: okResult }), [{ pluginId: "vis-ai-orchestrator", compatible: false }]);
+    activate(host);
+    await new Promise((r) => setTimeout(r, 20));
+    expect($<HTMLInputElement>("ld-mode-lobes-ai")!.checked).toBe(true);
+  });
+});
+
 describe("AI ツール", () => {
   it("患者の情報を返さず、4 KB に収まる", { timeout: 60000 }, async () => {
     const { host } = fakeHost();

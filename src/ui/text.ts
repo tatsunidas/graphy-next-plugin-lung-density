@@ -25,23 +25,68 @@ export function refusalText(t: Tr, code: string, detail: string): string {
     "desktop-only": ["PDF の作成はデスクトップ版だけで使えます。", "PDF output is available in the desktop app only."],
     "pdf-failed": ["PDF を作れませんでした。", "Could not create the PDF."],
     "no-dicom-pdf": ["この版の本体には DICOM-PDF の保存がありません。", "This version of the application cannot save DICOM-PDF."],
+    "orch-unavailable": [
+      "この本体では他のプラグインを呼べません（0.9.0 以降が必要）。本体を更新するか、別の方法を選んでください。",
+      "This application cannot call other plugins (0.9.0 or later is required). Update it or choose another method.",
+    ],
+    "orch-call": [
+      "AI オーケストレータを呼べませんでした。AI オーケストレータが入っているか、プラグインの管理画面で確かめてください。",
+      "Could not call the AI Orchestrator. Check that it is installed in the plugin manager.",
+    ],
+    "orch-no-provider": [
+      "肺葉を分割できる AI モデルのプラグインがありません（MONAI Bundle 0.3.0 以降が必要）。導入してからもう一度実行するか、別の方法を選んでください。",
+      "No AI-model plugin can segment lobes (MONAI Bundle 0.3.0 or later is required). Install it, or choose another method.",
+    ],
+    "orch-env": [
+      "計算機の準備が足りません。画像は送っていません。MONAI Bundle の窓で環境を確認し、案内のコマンドを実行してからもう一度実行してください。",
+      "The compute environment is not ready. No image was sent. Check it in the MONAI Bundle window, run the shown command, and try again.",
+    ],
+    "orch-contract": [
+      "AI モデルのプラグインの結果が、AI オーケストレータの契約に合わないため使いません（補正していません）。プラグインの更新を確かめてください。",
+      "The AI-model plugin's result does not match the orchestrator contract and was not used (nothing was corrected). Check for plugin updates.",
+    ],
+    "orch-failed": [
+      "AI オーケストレータ経由の肺葉の分割に失敗しました。別の方法を選ぶこともできます。",
+      "Lobe segmentation via the AI Orchestrator failed. You can choose another method.",
+    ],
+    "orch-bad-result": [
+      "AI オーケストレータの結果を読めません。プラグインの更新を確かめてください。",
+      "Could not read the AI Orchestrator's result. Check for plugin updates.",
+    ],
+    "orch-no-masks": [
+      "分割の結果のマスクが ROI マネージャに見つかりません。もう一度実行してください。",
+      "The result masks were not found in the ROI manager. Run again.",
+    ],
     busy: ["別の計算が実行中です。", "Another computation is running."],
     cancelled: ["取り消しました。", "Cancelled."],
     "store-conflict": ["記録が別の場所で更新されました。もう一度保存してください。", "The record changed elsewhere. Save again."],
   };
   const computeCodes: Record<string, [string, string]> = {
     "no-endpoint": ["環境設定 ＞ 外部の計算機 で計算機を登録してください。", "Register a compute endpoint in the settings."],
+    "colab-not-configured": ["環境設定 ＞ 外部の計算機 で Colab の設定を確かめてください（計算機が使える状態になっていません）。", "Check the Colab setup in the compute settings; the endpoint is not ready."],
+    "unknown-endpoint": ["指定された計算機が登録にありません。環境設定 ＞ 外部の計算機 を確かめてください。", "The endpoint is not registered. Check the compute settings."],
+    "t4-not-available": ["Colab の GPU（T4）を確保できませんでした。時間をおくか、別の計算機を選んでください。", "A Colab T4 GPU is not available. Try later or choose another endpoint."],
     "colab-signin-required": ["環境設定 ＞ 外部の計算機 で Google にログインしてください。", "Sign in to Google in the compute settings."],
     "local-unavailable": ["この PC の計算機を使えません。環境設定 ＞ 外部の計算機 を確かめてください。", "The local compute endpoint is unavailable."],
     "npz-duplicate-positions": ["同じ位置のスライスが 2 枚以上あります。1 回ぶんの撮影だけのシリーズで試してください。", "Duplicate slice positions."],
     "npz-uneven-spacing": ["スライスの間隔が揃っていません。", "Uneven slice spacing."],
   };
   if (code === "compute-refused" && computeCodes[detail]) return t(...computeCodes[detail]!);
+  // AI オーケストレータ経由の失敗: 計算機の理由（未登録・ログイン要など）はその案内を、それ以外は原因の符号を添える
+  if (code === "orch-failed") {
+    if (computeCodes[detail]) return t(...computeCodes[detail]!);
+    const base = t(...known["orch-failed"]!);
+    return detail ? `${base}（${detail}）` : base;
+  }
   if (known[code]) return t(...known[code]!);
   return detail && detail !== code ? `${code}: ${detail}` : code;
 }
 
 export function flagText(t: Tr, flag: string): string {
+  if (flag.startsWith("lobes-missing:")) {
+    const names = flag.slice("lobes-missing:".length);
+    return t(`次の肺葉が AI の結果にありません（無い葉は空として扱い、揃った葉だけで解析しています）: ${names}`, `These lobes were not in the AI result (treated as empty; only the present lobes were analyzed): ${names}`);
+  }
   const m: Record<string, [string, string]> = {
     "touches-first-or-last-slice": ["肺が撮影範囲の端まで続いています（容積と指標は撮影範囲内の値）。", "The lungs reach the first or last slice."],
     "touches-fov-edge": ["肺が画像の左右・前後の端に接しています。", "The lungs touch the edge of the field of view."],

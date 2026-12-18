@@ -1,16 +1,19 @@
 {
   "id": "vis-lung-density",
   "name": "肺野 低吸収域解析 (CT)",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "engines": {
-    "graphy": ">=0.6.8",
+    "graphy": ">=0.9.0",
     "os": [
       "win32",
       "darwin",
       "linux"
-    ]
+    ],
+    "plugins": {
+      "vis-ai-orchestrator": ">=0.1.0 <1.0.0"
+    }
   },
-  "description": "Quantify low-attenuation areas (emphysema), percentile densities and volumes of the lungs and lobes on chest CT. Lobes by TotalSegmentator on a compute endpoint, or a local threshold-based lung extraction. Research use only - not a diagnostic device.",
+  "description": "Quantify low-attenuation areas (emphysema), percentile densities and volumes of the lungs and lobes on chest CT. Lobes by an AI model through the AI Orchestrator (bundled MONAI), by TotalSegmentator on a compute endpoint, or a local threshold-based lung extraction. Research use only - not a diagnostic device.",
   "author": "Visionary Imaging Services, Inc.",
   "homepage": "https://github.com/tatsunidas/graphy-next-plugin-lung-density",
   "license": "MIT",
@@ -21,7 +24,8 @@
   "ui": "ui.js",
   "permissions": [
     "remote-compute",
-    "ai-tools"
+    "ai-tools",
+    "plugin-call"
   ],
   "aiTools": [
     {
@@ -80,5 +84,8 @@
         "required": []
       }
     }
-  ]
+  ],
+  "requires": {
+    "orchestrator.run": ">=1.0 <2.0"
+  }
 }

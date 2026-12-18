@@ -123,6 +123,7 @@ export function reportHtml(t: Tr, d: ReportDocument): string {
   const prov = r.provenance;
   const method = {
     "lobes-ai": t("AI による肺葉の分割", "AI lobe segmentation"),
+    "lobes-orch": t("AI による肺葉の分割（AI オーケストレータ経由）", "AI lobe segmentation (via AI Orchestrator)"),
     classic: t("しきい値による簡易抽出", "threshold-based extraction"),
     imported: t("取り込んだマスク", "imported masks"),
   }[prov.method];
