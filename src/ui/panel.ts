@@ -438,7 +438,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     const groups: [string, string[]][] = [
       [t("全体", "Whole"), ["all", "right", "left"]],
       [t("肺葉", "Lobes"), ["RUL", "RML", "RLL", "LUL", "LLL"]],
-      [t("肺野（各肺の高さを 3 等分）", "Zones (height thirds of each lung)"), ["right-upper", "right-middle", "right-lower", "left-upper", "left-middle", "left-lower"]],
+      [d.zoneBasis === "landmarks" ? t("肺野（上 = 肺の上端〜分岐部、残りを半分で中・下）", "Zones (upper = lung top to carina; the rest halved into middle and lower)") : t("肺野（分岐部が無いので、各肺の高さを 3 等分）", "Zones (no carina: height thirds of each lung)"), ["right-upper", "right-middle", "right-lower", "left-upper", "left-middle", "left-lower"]],
     ];
     const cell = `border:1px solid ${COLORS.line};padding:2px 8px`;
     const head = [t("領域", "Region"), t("容積 (mL)", "Volume (mL)"), t("低吸収域 (mL)", "LAA (mL)"), `LAA% (${thresholdText(d.threshold)})`, "Perc15 (HU)", "Perc1 (HU)", t("平均 (HU)", "Mean (HU)"), t("Gas Fraction 平均", "Mean Gas Fraction")];
@@ -478,9 +478,9 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
 
   function levelsBlock(): Node[] {
     const names: Record<LevelName, [string, string]> = {
-      upper: [t("上（大動脈弓の上縁）", "Upper (top of aortic arch)"), t("上肺野", "Upper zone")],
+      upper: [t("上（肺の上端。左右の高い方）", "Upper (lung top, the higher of the two)"), t("上肺野", "Upper zone")],
       middle: [t("中（気管分岐部）", "Middle (carina)"), t("中肺野", "Middle zone")],
-      lower: [t("下（横隔膜の 1〜3 cm 上）", "Lower (1-3 cm above diaphragm)"), t("下肺野", "Lower zone")],
+      lower: [t("下（肺の下端。左右の低い方。横隔膜近くは部分容積の影響を受ける）", "Lower (lung bottom, the lower of the two; partial volume near the diaphragm)"), t("下肺野", "Lower zone")],
     };
     const holder = el("div", { testid: "ld-level-table" });
     const cells = new Map<LevelName, { no: HTMLElement; r: HTMLElement; l: HTMLElement; all: HTMLElement }>();
@@ -540,8 +540,8 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     return [
       el("div", { textContent: t("3 断面（上・中・下の肺野を、左右別に比べる）", "Three levels (upper, middle, lower; right and left)"), style: "font-weight:bold;margin-top:6px" }),
       note(t(
-        "中の断面は気管分岐部から自動で入ります。上と下は、上の Ax で断面を選んで「この断面にする」を押してください（本体のビューアで選んでもかまいません）。",
-        "The middle level is set from the carina. Set the others by choosing a slice in Ax above and pressing the button (or from the viewer).",
+        "上は肺の上端（左右の高い方）、中は気管分岐部、下は肺の下端（左右の低い方）の断面が自動で入ります。端の断面は肺の面積が小さく、LAA% は参考値です。変えたいときは、上の Ax で断面を選んで「この断面にする」を押してください（本体のビューアで選んでもかまいません）。",
+        "Upper is the lung top (the higher of the two lungs), middle the carina, lower the lung bottom (the lower of the two). The end slices have a small lung area, so their LAA % is for reference. To change one, choose a slice in Ax above and press the button (or from the viewer).",
       )),
       el("div", { style: "display:flex;gap:8px;flex-wrap:wrap" }, card("upper"), card("middle"), card("lower")),
       holder,

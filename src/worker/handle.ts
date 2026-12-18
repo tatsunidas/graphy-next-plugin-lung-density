@@ -3,11 +3,12 @@ import { type ClassicFlag, extractLungs } from "../core/classic";
 import type { Grid } from "../core/grid";
 import { computeDensity, type DensityResult, type Threshold } from "../core/indices";
 import { computeMips, type Mips } from "../core/mip";
+import type { ZoneBounds } from "../core/zones";
 import { tracheaAir, type TracheaAir } from "../core/tracheaAir";
 
 export type Task =
   | { type: "classic"; data: Float32Array; grid: Grid }
-  | { type: "density"; data: Float32Array; labels: Uint8Array; grid: Grid; threshold: Threshold };
+  | { type: "density"; data: Float32Array; labels: Uint8Array; grid: Grid; threshold: Threshold; bounds: ZoneBounds | null };
 
 export type TaskResult =
   | { type: "classic"; data: Float32Array; ok: true; labels: Uint8Array; thresholdHu: number; flags: ClassicFlag[] }
@@ -22,7 +23,7 @@ export function handle(task: Task, onProgress: (f: number, stage: string) => voi
       : { type: "classic", data: task.data, ok: false, reason: r.reason };
   }
   onProgress(0.1, "density");
-  const density = computeDensity(task.data, task.labels, task.grid, task.threshold);
+  const density = computeDensity(task.data, task.labels, task.grid, task.threshold, task.bounds);
   onProgress(0.6, "mip");
   const mips = computeMips(task.data, task.labels, task.grid);
   onProgress(0.8, "trachea");

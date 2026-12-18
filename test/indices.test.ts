@@ -49,6 +49,29 @@ describe("computeDensity", () => {
     expect(r.upperMinusLower.right).toBeNull();
   });
 
+  it("目印があれば、上 = 上端〜分岐部、分岐部〜下端の半分より上が中・下が下（左右で共通）", () => {
+    // z = 2k [mm]（k=0..8、頭側が大きい）。上端 z=16、分岐部 z=10、下端 z=0 → 中と下の境は z=5
+    const bounds = { slices: { top: 8, carina: 5, bottom: 0 }, z: { top: 16, carina: 10, bottom: 0 } };
+    const { data, labels } = build((p) => (Math.floor(p / 100) >= 5 ? -980 : -850)); // k>=5（z>=10）だけ低吸収
+    const r = computeDensity(data, labels, grid, undefined, bounds);
+    expect(r.zoneBasis).toBe("landmarks");
+    const by = new Map(r.regions.map((x) => [x.id, x]));
+    // 上: k=5..8（4 枚）、中: z=6,8 → k=3,4（2 枚）、下: k=0..2（3 枚）。右肺は 5 列
+    expect(by.get("right-upper")!.voxels).toBe(4 * 50);
+    expect(by.get("right-middle")!.voxels).toBe(2 * 50);
+    expect(by.get("right-lower")!.voxels).toBe(3 * 50);
+    expect(by.get("left-upper")!.voxels).toBe(4 * 50);
+    expect(by.get("right-upper")!.laaPercent).toBe(100);
+    expect(by.get("right-middle")!.laaPercent).toBe(0);
+  });
+
+  it("分岐部が無ければ、各肺の高さの 3 等分に戻る（黙って別の境界にしない）", () => {
+    const { data, labels } = build(() => -850);
+    const r = computeDensity(data, labels, grid, undefined, null);
+    expect(r.zoneBasis).toBe("thirds");
+    expect(new Map(r.regions.map((x) => [x.id, x])).get("right-upper")!.voxels).toBe(3 * 50);
+  });
+
   it("気道のラベルは肺に数えない", () => {
     const { data, labels } = build(() => -1000);
     labels.fill(L.AIRWAY, 0, 100);

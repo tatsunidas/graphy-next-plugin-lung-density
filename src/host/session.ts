@@ -10,6 +10,7 @@ import type { Mips } from "../core/mip";
 import { FUSION_STOPS, GAS_STOPS, renderMip, renderSlice, type ViewMode } from "../core/render";
 import { reportHtml } from "../core/reportHtml";
 import { type LevelRow, type Method, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
+import { type ZoneBounds, zoneBounds } from "../core/zones";
 import { carinaSlice, type TracheaAir } from "../core/tracheaAir";
 import type { DensityResult } from "../core/indices";
 import { type Tr } from "../ui/text";
@@ -123,7 +124,8 @@ export class Session {
     if (String(this.target.modality).toUpperCase() !== "CT") throw new Refusal("not-ct");
     const v = await this.host.loadVolume(this.ref(), (a, b) => onProgress(b ? a / b : 0, "load"));
     if (!v) throw new Refusal("no-volume");
-    if (v.unit !== "HU") throw new Refusal("not-hu", v.unit);
+    // CT の RescaleType は省かれることがある（LIDC-IDRI など）。校正（傾き・切片）があり単位が空なら、CT の定義どおり HU。校正が無い（raw）ものは断る
+    if (v.unit !== "HU" && v.unit !== "") throw new Refusal("not-hu", v.unit);
     if (!v.indexToWorld.every(Number.isFinite)) throw new Refusal("no-geometry");
     if (!isAxial(v)) throw new Refusal("not-axial");
     this.s.volume = v;
@@ -286,10 +288,16 @@ export class Session {
     this.setLabels(labels, "imported", `masks: ${names.join(", ")}`, []);
   }
 
+  /** 気管の分岐部が分からない抽出では null（領域は各肺の高さの 3 等分に戻る）。 */
+  private zoneBoundsNow(): ZoneBounds | null {
+    if (this.s.flags.includes("no-carina") || this.s.flags.includes("no-trachea") || !this.s.labels || !this.s.volume) return null;
+    return zoneBounds(this.s.labels, this.s.volume);
+  }
+
   private async runDensity(threshold: Threshold, onProgress: Progress) {
     if (!this.s.labels) throw new Refusal("not-segmented");
     const v = await this.ensureVolume(onProgress);
-    const r = await this.work({ type: "density", data: v.data, labels: this.s.labels, grid: { dims: v.dims, indexToWorld: v.indexToWorld }, threshold }, onProgress);
+    const r = await this.work({ type: "density", data: v.data, labels: this.s.labels, grid: { dims: v.dims, indexToWorld: v.indexToWorld }, threshold, bounds: this.zoneBoundsNow() }, onProgress);
     if (r.type !== "density") throw new Error("unexpected");
     return r;
   }
@@ -307,7 +315,13 @@ export class Session {
     // 分岐部が分からない抽出では、気管とした所が気管とは限らないので使わない
     const carinaKnown = !this.s.flags.includes("no-carina") && !this.s.flags.includes("no-trachea");
     this.s.tracheaAir = carinaKnown ? r.tracheaAir : null;
-    if (carinaKnown && this.s.levels.middle === undefined) {
+    // 3 断面の既定: 上 = 肺の上端、中 = 気管分岐部、下 = 肺の下端。手で置いたものは上書きしない
+    const b = this.zoneBoundsNow();
+    if (b) {
+      if (this.s.levels.upper === undefined) this.s.levels.upper = b.slices.top;
+      if (this.s.levels.middle === undefined) this.s.levels.middle = b.slices.carina;
+      if (this.s.levels.lower === undefined) this.s.levels.lower = b.slices.bottom;
+    } else if (carinaKnown && this.s.levels.middle === undefined) {
       const k = carinaSlice(this.s.labels!, this.s.volume!);
       if (k !== null) this.s.levels.middle = k;
     }
