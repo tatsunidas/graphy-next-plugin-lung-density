@@ -4,7 +4,9 @@
  */
 import { flagText, type Tr, warningText } from "../ui/text";
 import { type PatientInfo, sexLabel } from "./patient";
+import { REFERENCES, REFERENCE_THRESHOLD_HU, position } from "./references";
 import { REGION_NAMES, type Report, thresholdText } from "./report";
+import { GAS_STOPS } from "./render";
 import type { LevelName } from "../host/session";
 
 export interface ReportDocument {
@@ -14,6 +16,8 @@ export interface ReportDocument {
   flags: string[];
   /** 指定した断面の画像（PNG の data URL）。 */
   levelImages: Partial<Record<LevelName, string>>;
+  /** MIP のフュージョン（PNG の data URL）。LAA と Gas Fraction の、冠状断・右矢状断・左矢状断。 */
+  mipImages?: Partial<Record<"laa" | "gas", Partial<Record<"cor" | "sagR" | "sagL", string>>>>;
   findings: string;
   author: string;
   createdAt: string;
@@ -34,20 +38,62 @@ function table(head: string[], rows: string[][], cls = "num"): string {
   return `<table class="${cls}"><thead>${tr(head, "th")}</thead><tbody>${rows.map((r) => tr(r, "td")).join("")}</tbody></table>`;
 }
 
-function histogramSvg(r: Report): string {
+function histogramSvg(hist: ArrayLike<number>, thresholdHu: number): string {
   const lo = -1050;
   const hi = -500;
-  const bins = Array.from(r.density.histogram.slice(lo + 1100, hi + 1100));
+  const bins = Array.from(hist).slice(lo + 1100, hi + 1100);
   const max = Math.max(1, ...bins);
   const w = 660;
   const x = (hu: number) => ((hu - lo) / (hi - lo)) * w;
   const bars = bins.map((n, i) => `<rect x="${(i / bins.length) * w}" y="${110 - (n / max) * 100}" width="${w / bins.length + 0.3}" height="${(n / max) * 100}"/>`).join("");
   let ticks = "";
   for (let v = -1000; v <= hi; v += 100) ticks += `<text x="${x(v)}" y="124" text-anchor="middle">${v}</text>`;
-  const th = x(r.density.threshold.hu);
+  const th = x(thresholdHu);
   return `<svg viewBox="-16 0 ${w + 32} 128" width="100%"><g fill="#44546a">${bars}</g>` +
     `<line x1="${th}" y1="0" x2="${th}" y2="110" stroke="#c00000" stroke-width="1.5"/>` +
-    `<text x="${th + 4}" y="10" fill="#c00000">${r.density.threshold.hu} HU</text><line x1="0" y1="110" x2="${w}" y2="110" stroke="#000"/>${ticks}</svg>`;
+    `<text x="${th + 4}" y="10" fill="#c00000">${thresholdHu} HU</text><line x1="0" y1="110" x2="${w}" y2="110" stroke="#000"/>${ticks}</svg>`;
+}
+
+/** Gas Fraction の色の凡例（0.70〜1.00）。 */
+function gasLegendSvg(): string {
+  const stops = GAS_STOPS.map(([v, c]) => `<stop offset="${((v - 0.7) / 0.3) * 100}%" stop-color="rgb(${c.join(",")})"/>`).join("");
+  const ticks = [0.7, 0.8, 0.9, 1.0].map((v) => `<text x="${((v - 0.7) / 0.3) * 200}" y="22" text-anchor="middle">${v.toFixed(2)}</text>`).join("");
+  return `<svg viewBox="-12 0 224 26" width="45mm"><defs><linearGradient id="gl">${stops}</linearGradient></defs><rect x="0" y="0" width="200" height="9" fill="url(#gl)" stroke="#999"/>${ticks}</svg>`;
+}
+
+
+function mipSection(t: Tr, d: ReportDocument): string {
+  const m = d.mipImages;
+  if (!m) return "";
+  const names = { cor: t("冠状断（両肺）", "Coronal (both lungs)"), sagR: t("右肺 矢状断", "Right lung sagittal"), sagL: t("左肺 矢状断", "Left lung sagittal") };
+  const row = (kind: "laa" | "gas") => `<div class="mips">${(["cor", "sagR", "sagL"] as const).map((k) => {
+    const url = m[kind]?.[k];
+    return url ? `<figure><img src="${esc(url)}" alt=""><figcaption>${esc(names[k])}</figcaption></figure>` : "";
+  }).join("")}</div>`;
+  return `<h2>${esc(t("フュージョン MIP", "Fusion MIPs"))}</h2>
+<p class="note">${esc(t("肺の内側のボクセルだけを投影した MIP。下地の濃淡は線上の最大の CT 値、色は線上の最小の CT 値。体積の割合ではない。黄色は「その線上に −950 HU 未満のボクセルが 1 つでもある」ことを示すので、線が長いほど黄色になりやすく、低吸収域の割合（%）とは比べられない。冠状断は頭が上・患者の右が画像の左、矢状断は頭が上・前が画像の左。",
+    "MIPs of the voxels inside the lungs. Grey level: maximum HU along the ray; colour: minimum HU along the ray. Not a volume fraction. Yellow means at least one voxel along the ray is below −950 HU, so longer rays turn yellow more easily; it is not comparable to LAA %. Coronal: head up, patient right on image left. Sagittal: head up, anterior on image left."))}</p>
+<h3>${esc(t(`低吸収域（${thresholdText(d.report.density.threshold)} を黄色）`, `Low-attenuation (${thresholdText(d.report.density.threshold)} in yellow)`))}</h3>${row("laa")}
+<h3>Gas Fraction</h3>${gasLegendSvg()}${row("gas")}`;
+}
+
+function referenceSection(t: Tr, r: Report): string {
+  const th = r.density.threshold;
+  const regions = (["all", "right", "left"] as const).map((id) => r.density.regions.find((x) => x.id === id)).filter((x): x is NonNullable<typeof x> => !!x);
+  const head = `<h2>${esc(t("参照値との位置づけ（判定ではない）", "Position against reference values (not a judgement)"))}</h2>`;
+  const notes = `<p class="note">${esc(t(
+    "正常・異常の判定はしない。日本人の健常者の基準値は見つかっていない（日本呼吸器学会のガイドラインは LAA% に正常値は存在しないとしている）。参照集団の撮影条件（全吸気・非造影・人種・不等号の向き）は本検査と違いうる。Gas Fraction と Perc15 には使える参照値が見つかっていない。値は抄録・全文要約からの転記。",
+    "No normal/abnormal judgement is made. No reference values for healthy Japanese people were found (the Japanese Respiratory Society guideline states LAA% has no normal value). Acquisition conditions of the reference groups (full inspiration, non-contrast, ethnicity, inequality direction) may differ from this study. No usable reference was found for Gas Fraction or Perc15. Values transcribed from abstracts / summaries."))}</p>`;
+  if (th.hu !== REFERENCE_THRESHOLD_HU) {
+    return head + `<p>${esc(t(`しきい値が ${thresholdText(th)} のため、参照値（−950 HU）とは比べない。`, `The threshold is ${thresholdText(th)}, so no comparison is made with the references (−950 HU).`))}</p>` + notes;
+  }
+  const word = { above: t("より上", "above"), below: t("より下", "below"), equal: t("と同じ", "equal to") };
+  const rows = regions.flatMap((x) => REFERENCES.map((ref) => {
+    const p = position(x.laaPercent, ref, th.hu)!;
+    return [t(REGION_NAMES[x.id]?.ja ?? x.id, REGION_NAMES[x.id]?.en ?? x.id), `${num(x.laaPercent)} %`, `${ref.value.toFixed(1)} %（${ref.citation.split(" (")[0]}）`, word[p]];
+  }));
+  const basis = `<ul>${REFERENCES.map((ref) => `<li>${esc(ref.citation)}: ${esc(t(...ref.basis))}</li>`).join("")}</ul>`;
+  return head + table([t("領域", "Region"), t("本検査の LAA-950 %", "This study LAA-950 %"), t("参照値", "Reference"), t("位置づけ", "Position")], rows, "plain") + basis + notes;
 }
 
 export function reportHtml(t: Tr, d: ReportDocument): string {
@@ -94,10 +140,15 @@ th, td { border: 1px solid #999; padding: 0.7mm 2mm; text-align: left; vertical-
 th { background: #eee; font-weight: bold; }
 .num td + td { text-align: right; }
 .kv th { width: 34%; }
+.plain td:nth-child(2) { text-align: right; }
+.plain th:nth-child(1), .plain td:nth-child(1), .plain th:nth-child(4), .plain td:nth-child(4), .plain td:nth-child(2) { white-space: nowrap; }
 .figures { display: flex; gap: 3mm; break-inside: avoid; } figure { margin: 0 0 2mm; flex: 1; } figure img { width: 100%; max-width: 60mm; display: block; }
 .text { white-space: pre-wrap; }
 ul { margin: 1mm 0; padding-left: 5mm; }
 svg text { font-size: 10px; }
+h3 { font-size: 10pt; margin: 2mm 0 0.5mm; break-after: avoid; }
+.note { font-size: 8.5pt; margin: 1mm 0; }
+.mips { display: flex; gap: 3mm; break-inside: avoid; } .mips figure img { max-width: 52mm; }
 </style></head><body>
 <h1>${esc(t("CT 肺野の低吸収域解析レポート", "CT lung low-attenuation analysis report"))}</h1>
 <div class="research">${esc(t("研究・教育用。診断には使わない。", "For research and education only. Not for diagnosis."))}</div>
@@ -120,12 +171,19 @@ ${pairs([
 ${warnings.length ? `<ul>${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
 <h2>${esc(t("結果", "Results"))}（${esc(t("低吸収域", "LAA"))} ${esc(thresholdText(r.density.threshold))}）</h2>
 ${table([t("領域", "Region"), t("容積 mL", "Volume mL"), t("低吸収域 mL", "LAA mL"), t("低吸収域 %", "LAA %"), "Perc15 HU", "Perc1 HU", t("平均 HU", "Mean HU"), t("Gas Fraction 平均", "Mean Gas Fraction")], regions)}
-<h2>${esc(t("CT 値の分布（全肺）", "HU histogram (both lungs)"))}</h2>
-${histogramSvg(r)}
+<h2>${esc(t("CT 値の分布", "HU histograms"))}</h2>
+${(() => {
+    const hs = r.density.sideHistograms;
+    const one = (name: string, h: ArrayLike<number> | undefined) => (h ? `<h3>${esc(name)}</h3>${histogramSvg(h, r.density.threshold.hu)}` : "");
+    return one(t("全肺", "Both lungs"), r.density.histogram) + one(t("右肺", "Right lung"), hs?.right) + one(t("左肺", "Left lung"), hs?.left) +
+      `<p class="note">${esc(t("縦軸は各グラフの最大で揃えた相対値（グラフどうしの高さは比べられない）。横軸は共通。赤線はしきい値。", "Vertical axis is relative to each plot's own maximum (heights are not comparable between plots). Horizontal axis is shared. Red line: threshold."))}</p>`;
+  })()}
 <h2>${esc(t("3 断面", "Three levels"))}</h2>
 ${r.levels.length
     ? `<div class="figures">${images}</div>${table([t("断面・側", "Level / side"), t("肺の面積 cm²", "Lung cm²"), t("低吸収域 cm²", "LAA cm²"), t("低吸収域 %", "LAA %")], levelRows)}`
     : `<p>${esc(t("断面は指定されていません。", "No level was chosen."))}</p>`}
+${mipSection(t, d)}
+${referenceSection(t, r)}
 ${d.findings.trim() ? `<h2>${esc(t("所見", "Findings"))}</h2><div class="text">${esc(d.findings.trim())}</div>` : ""}
 <h2>${esc(t("方法", "Method"))}</h2>
 ${pairs([

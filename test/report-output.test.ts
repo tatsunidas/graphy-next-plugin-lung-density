@@ -13,7 +13,12 @@ const report: Report = {
   density: {
     threshold: { hu: -950, operator: "<" },
     histogram: new Array(4000).fill(1),
-    regions: [{ id: "all", voxels: 10, volumeMl: 5000.4, laaVolumeMl: 617, laaPercent: 12.34, perc15: -941, perc1: -980, meanHu: -852.2, gasFraction: 0.8522 }],
+    sideHistograms: { right: new Array(4000).fill(1), left: new Array(4000).fill(2) },
+    regions: [
+      { id: "all", voxels: 10, volumeMl: 5000.4, laaVolumeMl: 617, laaPercent: 12.34, perc15: -941, perc1: -980, meanHu: -852.2, gasFraction: 0.8522 },
+      { id: "right", voxels: 6, volumeMl: 3000, laaVolumeMl: 60, laaPercent: 2.0, perc15: -930, perc1: -970, meanHu: -850, gasFraction: 0.85 },
+      { id: "left", voxels: 4, volumeMl: 2000, laaVolumeMl: 20, laaPercent: 1.1, perc15: -930, perc1: -970, meanHu: -850, gasFraction: 0.85 },
+    ],
   } as never,
   provenance: { pluginVersion: "9.9.9", method: "classic", methodDetail: "threshold", visuallyConfirmed: false, voxelMm: [0.7, 0.7, 1] },
   conditions: { ...EMPTY_CONDITIONS, kernel: "B31f" },
@@ -69,6 +74,47 @@ describe("印刷用のレポート", () => {
     const html = reportHtml(translator("en"), doc({ findings: evil, patient: parsePatient(tags({ PatientID: evil })) }));
     expect(html).not.toContain(evil);
     expect(text(html)).toContain(evil);
+  });
+});
+
+describe("ヒストグラム・MIP・参照値", () => {
+  const png = "data:image/png;base64,AAAA";
+  const mipImages = { laa: { cor: png, sagR: png, sagL: png }, gas: { cor: png, sagR: png, sagL: png } };
+  const parse = (html: string) => new DOMParser().parseFromString(html, "text/html");
+
+  it("ヒストグラムは全肺・右肺・左肺の 3 つ、MIP は 6 枚", () => {
+    const d = parse(reportHtml(translator("ja"), doc({ mipImages })));
+    expect(d.querySelectorAll("svg g[fill='#44546a']").length).toBe(3);
+    const b = text(reportHtml(translator("ja"), doc({ mipImages })));
+    for (const s of ["全肺", "右肺", "左肺", "冠状断（両肺）", "右肺 矢状断", "左肺 矢状断", "Gas Fraction"]) expect(b).toContain(s);
+    expect(d.querySelectorAll(".mips img").length).toBe(6);
+  });
+
+  it("LAA-950 の値を 3 つの参照値と並べ、上・下・同じだけを書く（判定語は出さない）", () => {
+    const rows = Array.from(parse(reportHtml(translator("ja"), doc())).querySelectorAll("h2")).find((h) => h.textContent!.includes("参照値"))!.nextElementSibling!.querySelectorAll("tbody tr");
+    const cells = Array.from(rows).map((r) => Array.from(r.querySelectorAll("td")).map((c) => c.textContent!));
+    expect(cells.length).toBe(9);
+    // 全肺 12.3 %: 6.0 / 2.0 / 1.1 のどれより上
+    expect(cells.slice(0, 3).map((c) => c[3])).toEqual(["より上", "より上", "より上"]);
+    // 右肺 2.0 %: 6% より下、Zach 2.0 と同じ、MESA 1.1 より上
+    expect(cells.slice(3, 6).map((c) => c[3])).toEqual(["より下", "と同じ", "より上"]);
+    // 左肺 1.1 %: MESA 1.1 と同じ
+    expect(cells[8]![3]).toBe("と同じ");
+    const all = text(reportHtml(translator("ja"), doc()));
+    // 注記は「正常・異常の判定はしない」と書くので、判定を示す語だけを探す
+    for (const w of ["高リスク", "正常です", "異常です", "異常あり", "リスクが高"]) expect(all).not.toContain(w);
+    expect(new Set(cells.map((c) => c[3]))).toEqual(new Set(["より上", "より下", "と同じ"]));
+    expect(all).toContain("判定ではない");
+    expect(all).toContain("10.1513/AnnalsATS.201310-364OC");
+  });
+
+  it("しきい値が −950 HU でないときは比べない", () => {
+    const other = { ...report, density: { ...report.density, threshold: { hu: -910, operator: "<" as const } } };
+    const html = reportHtml(translator("ja"), doc({ report: other }));
+    expect(text(html)).toContain("比べない");
+    const h = Array.from(parse(html).querySelectorAll("h2")).find((x) => x.textContent!.includes("参照値"))!;
+    expect(h.nextElementSibling!.tagName).toBe("P"); // 表ではなく説明だけ
+    expect(text(html)).not.toContain("より上");
   });
 });
 

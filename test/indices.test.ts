@@ -47,6 +47,11 @@ describe("computeDensity", () => {
     expect(by.get("right-lower")!.laaPercent).toBe(0);
     expect(r.hasLobes).toBe(false);
     expect(r.upperMinusLower.right).toBeNull();
+    // 右・左のヒストグラムの総数は各領域のボクセル数と一致し、足すと全肺のヒストグラムになる
+    const sum = (h: ArrayLike<number>) => Array.from(h).reduce((a, b) => a + b, 0);
+    expect(sum(r.sideHistograms.right)).toBe(by.get("right")!.voxels);
+    expect(sum(r.sideHistograms.left)).toBe(by.get("left")!.voxels);
+    expect(Array.from(r.histogram)).toEqual(Array.from(r.histogram, (_, i) => r.sideHistograms.right[i]! + r.sideHistograms.left[i]!));
   });
 
   it("目印があれば、上 = 上端〜分岐部、分岐部〜下端の半分より上が中・下が下（左右で共通）", () => {
