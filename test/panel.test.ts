@@ -23,7 +23,7 @@ HTMLCanvasElement.prototype.toBlob = function (done: BlobCallback) {
 };
 HTMLCanvasElement.prototype.toDataURL = () => "data:image/png;base64,AAAA";
 
-function fakeHost(o: PhantomOptions & { modality?: string; env?: object } = {}) {
+function fakeHost(o: PhantomOptions & { modality?: string; env?: object; unit?: string } = {}) {
   const p = phantom(o);
   const [nx, ny, nz] = p.grid.dims;
   const m = p.grid.indexToWorld;
@@ -46,7 +46,7 @@ function fakeHost(o: PhantomOptions & { modality?: string; env?: object } = {}) 
     },
     loadVolume: async () => ({
       data: p.data.slice(), dims: p.grid.dims, spacing: [2, 2, 2.5], indexToWorld: m, worldToIndex,
-      ipp: [m[3], m[7], m[11]], iop: [1, 0, 0, 0, 1, 0], sliceStep: [0, 0, 2.5], unit: "HU", modality: "CT", sliceThickness: 1,
+      ipp: [m[3], m[7], m[11]], iop: [1, 0, 0, 0, 1, 0], sliceStep: [0, 0, 2.5], unit: o.unit ?? "HU", modality: "CT", sliceThickness: 1,
     }),
     getPixelData: async (_t: string, opts: { sliceIndex: number }) => ({ cols: nx, rows: ny, ipp: [m[3], m[7], m[11]! + 2.5 * opts.sliceIndex] }),
     listSegments: () => [],
@@ -98,7 +98,7 @@ describe("画面", () => {
     await vi.waitFor(() => expect($("ld-levels")!.textContent).toContain("中（気管分岐部）"));
     click("ld-set-upper");
     await done();
-    await vi.waitFor(() => expect($("ld-levels")!.querySelectorAll("tr")).toHaveLength(3));
+    await vi.waitFor(() => expect($("ld-levels")!.querySelectorAll("tr")).toHaveLength(4)); // 見出し + 上・中・下（測定時に 3 つとも既定で入る）
     // タイルのスライス 76（0 始まり）→ 画像番号 77
     expect($("ld-levels")!.querySelectorAll("tr")[1]!.children[1]!.textContent).toBe("77");
 
@@ -166,9 +166,22 @@ describe("画面", () => {
     expect(same(before, pixels("ld-ax"))).toBe(false);
 
     click("ld-level-use-ax-upper");
-    await vi.waitFor(() => expect($("ld-levels")!.querySelectorAll("tr")).toHaveLength(3));
+    await vi.waitFor(() => expect($("ld-levels")!.querySelectorAll("tr")).toHaveLength(4)); // 見出し + 上・中・下（測定時に 3 つとも既定で入る）
     const rows = Array.from($("ld-levels")!.querySelectorAll("tr")).slice(1).map((r) => [r.children[0]!.textContent, r.children[1]!.textContent]);
     expect(rows.find((r) => r[0]!.startsWith("上"))![1]).toBe(String(Number(initial) + 6));
+  });
+
+  it("CT の RescaleType が空（LIDC など）でも HU として解析できる。校正が無い（raw）ものは断る", async () => {
+    for (const [unit, ok] of [["raw", false], ["", true]] as const) { // 状態はシリーズごとに残るので、断る方を先に
+      document.body.replaceChildren();
+      const { host } = fakeHost({ unit });
+      activate(host);
+      $<HTMLInputElement>("ld-mode-classic")!.click();
+      click("ld-run");
+      await done();
+      if (ok) expect($("ld-results")!.textContent).toContain("全肺");
+      else expect(status()).toContain("HU に校正されていません");
+    }
   });
 
   it("CT でなければ理由を出して止める", async () => {

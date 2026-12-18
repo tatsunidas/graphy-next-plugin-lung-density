@@ -8,6 +8,7 @@
  * 正常・異常の判定はしない。
  */
 import { type Grid, voxelVolumeMm3, world } from "./grid";
+import type { ZoneBounds } from "./zones";
 import { L, LABEL_COUNT, LEFT_LABELS, LOBE_LABELS, RIGHT_LABELS, isLung } from "./labels";
 
 export type Operator = "<" | "<=";
@@ -48,6 +49,8 @@ export interface DensityResult {
   /** 上葉 − 下葉の %LAA（肺葉があるときだけ）。 */
   upperMinusLower: { right: number | null; left: number | null };
   hasLobes: boolean;
+  /** 上中下の境界の決め方。landmarks = 肺の上端・分岐部・下端、thirds = 各肺の高さを 3 等分（分岐部が無いとき）。 */
+  zoneBasis: "landmarks" | "thirds";
 }
 
 const ZONE_NAMES = ["upper", "middle", "lower"] as const;
@@ -57,11 +60,13 @@ export function computeDensity(
   labels: Uint8Array,
   grid: Grid,
   threshold: Threshold = DEFAULT_THRESHOLD,
+  bounds: ZoneBounds | null = null,
 ): DensityResult {
   const [nx, ny, nz] = grid.dims;
   if (data.length !== nx * ny * nz || labels.length !== data.length) throw new Error("size-mismatch");
 
-  // 左右それぞれの肺の高さ（患者の頭尾方向）。上中下はこれを 3 等分する
+  // 上中下: 目印があれば、上 = 上端〜分岐部、分岐部〜下端の半分より上が中・下が下（左右の肺で共通）。
+  // 無ければ、左右それぞれの肺の高さ（患者の頭尾方向）を 3 等分する
   const side = new Uint8Array(LABEL_COUNT); // 1=右 2=左
   for (const v of RIGHT_LABELS) side[v] = 1;
   for (const v of LEFT_LABELS) side[v] = 2;
@@ -80,6 +85,7 @@ export function computeDensity(
     }
   }
 
+  const midZ = bounds ? (bounds.z.carina + bounds.z.bottom) / 2 : 0;
   // (ラベル, 上中下) の升ごとに 1 回で数え、領域はあとで足し合わせる
   const cells = LABEL_COUNT * ZONES;
   const hist = new Uint32Array(cells * BINS);
@@ -98,8 +104,12 @@ export function computeDensity(
         const v = data[p]!;
         if (!Number.isFinite(v)) continue;
         const s = side[label]!;
-        const third = (zMax[s]! - zMin[s]!) / ZONES;
-        const zone = z >= zMax[s]! - third ? 0 : z < zMin[s]! + third ? 2 : 1;
+        let zone: number;
+        if (bounds) zone = z >= bounds.z.carina ? 0 : z >= midZ ? 1 : 2;
+        else {
+          const third = (zMax[s]! - zMin[s]!) / ZONES;
+          zone = z >= zMax[s]! - third ? 0 : z < zMin[s]! + third ? 2 : 1;
+        }
         const c = label * ZONES + zone;
         const bin = Math.min(BINS - 1, Math.max(0, Math.round(v) - HIST_MIN));
         hist[c * BINS + bin]!++;
@@ -173,6 +183,7 @@ export function computeDensity(
     histogram: all ? all.hist : new Uint32Array(BINS),
     floorPercent: lungTotal ? (100 * floor) / lungTotal : 0,
     upperMinusLower: { right: diff("RUL", "RLL"), left: diff("LUL", "LLL") },
+    zoneBasis: bounds ? "landmarks" : "thirds",
     hasLobes: LOBE_LABELS.some((v) => byId.has(lobeIds[v]!)),
   };
 }
