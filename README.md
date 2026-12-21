@@ -112,4 +112,4 @@ npm run verify   # 型の検査、テスト、ui.js のビルド
 
 ## ライセンス
 
-このプラグインのコードは MIT。TotalSegmentator と各モデルの重みは、それぞれの配布元の条件に従う。
+このプラグインのコードは GNU Affero General Public License v3.0 以降（AGPL-3.0-or-later。GRAPHY-Next 本体と同じ）。著作権は Visionary Imaging Services, Inc.。TotalSegmentator と各モデルの重みは、それぞれの配布元の条件に従う。
