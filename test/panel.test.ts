@@ -417,7 +417,7 @@ describe("AI オーケストレータ経由の肺葉", () => {
     $<HTMLInputElement>("ld-mode-lobes-orch")!.click();
     click("ld-run");
     await done();
-    expect(status()).toContain("0.9.0 以降が必要");
+    expect(status()).toContain("0.10.0 以降が必要");
   });
 
   it("オーケストレータが互換でない（一覧に無い）ときも、既定は従来の方式", async () => {

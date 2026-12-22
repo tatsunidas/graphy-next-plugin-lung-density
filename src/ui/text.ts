@@ -27,8 +27,8 @@ export function refusalText(t: Tr, code: string, detail: string): string {
     "pdf-failed": ["PDF を作れませんでした。", "Could not create the PDF."],
     "no-dicom-pdf": ["この版の本体には DICOM-PDF の保存がありません。", "This version of the application cannot save DICOM-PDF."],
     "orch-unavailable": [
-      "この本体では他のプラグインを呼べません（0.9.0 以降が必要）。本体を更新するか、別の方法を選んでください。",
-      "This application cannot call other plugins (0.9.0 or later is required). Update it or choose another method.",
+      "この本体では他のプラグインを呼べません（0.10.0 以降が必要）。本体を更新するか、別の方法を選んでください。",
+      "This application cannot call other plugins (0.10.0 or later is required). Update it or choose another method.",
     ],
     "orch-call": [
       "AI オーケストレータを呼べませんでした。AI オーケストレータが入っているか、プラグインの管理画面で確かめてください。",
