@@ -596,7 +596,11 @@ describe("再構成関数の正規化", () => {
     expect($("ld-norm-chosen")!.textContent).toContain("STANDARD");
     expect($<HTMLButtonElement>("ld-norm-run")!.disabled).toBe(false);
     click("ld-norm-run");
+    // 計算中は、区画の中にも進み具合と取り消しが出る
+    expect($("ld-norm-busy")).not.toBeNull();
+    expect($("ld-norm-cancel")).not.toBeNull();
     await done();
+    await vi.waitFor(() => expect($("ld-norm-busy")).toBeNull());
     expect(status()).toContain("原値はそのまま");
 
     expect(header().slice(8)).toEqual(["LAA% 正規化後", "Perc15 正規化後 (HU)"]);
@@ -614,13 +618,16 @@ describe("再構成関数の正規化", () => {
     expect(a[0]).toBe(b[0]);
 
     // 読み取りツールは画面と同じ値
-    const tool = (await aiTools.get_results!({}, sharpHost.host)) as { rows: unknown[][]; kernelNormalized: { rows: unknown[][]; method: string; referenceName: string; referenceBandEnergiesHU: number[] } };
+    const tool = (await aiTools.get_results!({}, sharpHost.host)) as { rows: unknown[][]; kernelNormalizedRows: unknown[][]; kernelNormalized: { method: string; referenceName: string; referenceBandEnergiesHU: number[] } };
     expect(tool.rows[0]![1]).toBeCloseTo(sharpLaa, 1);
-    expect(tool.kernelNormalized.rows[0]![0]).toBe("all");
-    expect(Number((tool.kernelNormalized.rows[0]![1] as number).toFixed(1))).toBe(normLaa);
-    expect(String(tool.kernelNormalized.rows[0]![2])).toBe(after[9]);
+    expect(tool.kernelNormalizedRows[0]![0]).toBe("all");
+    expect(Number((tool.kernelNormalizedRows[0]![1] as number).toFixed(1))).toBe(normLaa);
+    expect(String(tool.kernelNormalizedRows[0]![2])).toBe(after[9]);
     expect(tool.kernelNormalized.referenceName).toBe(saved[0]!.name);
     expect(JSON.stringify(tool).length).toBeLessThan(4096);
+    // 本体は深さ 3 までしか返さない（根が 1）。それより深い所に値を置かない
+    const depth = (x: unknown): number => (x !== null && typeof x === "object" ? 1 + Math.max(0, ...Object.values(x).map(depth)) : 0);
+    expect(depth(tool)).toBeLessThanOrEqual(3);
     expect(JSON.stringify(tool)).not.toMatch(/SECRET/);
 
     // CSV と記録
@@ -662,6 +669,8 @@ describe("再構成関数の正規化", () => {
     expect($("ld-norm-mismatch")!.textContent).toContain("画素の大きさ");
     expect($("ld-norm-mismatch")!.textContent).not.toContain("メーカー");
     expect($<HTMLButtonElement>("ld-norm-run")!.disabled).toBe(true);
+    expect($<HTMLButtonElement>("ld-norm-run")!.style.opacity).toBe("0.45"); // 押せないことが見た目で分かる
+    expect($("ld-norm-busy")).toBeNull();
     click("ld-norm-run");
     expect($("ld-progress")!.style.display).toBe("none");
     expect(header()).toHaveLength(8);

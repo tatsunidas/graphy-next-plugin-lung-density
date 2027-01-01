@@ -30,7 +30,7 @@ function summary(session: Session, d: DensityResult, withNorm = false) {
     zones: d.zones ? { source: d.zones.source, upperMiddleZmm: round(d.zones.upperMidMm, 1), middleLowerZmm: round(d.zones.midLowerMm, 1) } : null,
     columns: ["region", "laaPercent", "perc15HU", "volumeMl", "meanHU", "gasFraction"],
     rows: d.regions.map((r) => [r.id, round(r.laaPercent), r.perc15, Math.round(r.volumeMl), Math.round(r.meanHu), round(r.gasFraction, 3)]),
-    // 再構成関数の正規化をした値（画面で計算したときだけ。原値は上の rows のまま）
+    // 再構成関数の正規化をした値（画面で計算したときだけ。原値は上の rows のまま）。本体は深さ 3 までしか返さないので、行は最上位に置く
     ...(n
       ? {
           kernelNormalized: {
@@ -40,8 +40,8 @@ function summary(session: Session, d: DensityResult, withNorm = false) {
             referenceBandEnergiesHU: n.reference.energies.map((e) => round(e)),
             iterations: n.iterations,
             columns: ["region", "laaPercent", "perc15HU"],
-            rows: n.regions.map((r) => [r.id, round(r.laaPercent), r.perc15]),
           },
+          kernelNormalizedRows: n.regions.map((r) => [r.id, round(r.laaPercent), r.perc15]),
         }
       : {}),
   };

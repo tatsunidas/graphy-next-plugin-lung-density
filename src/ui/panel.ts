@@ -711,6 +711,23 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
 
   // ---- 再構成関数の正規化 -------------------------------------------------------
 
+  /** 区画の中に出す進み具合（進捗の帯は窓の上端にあり、区画からは見えないことがある）。 */
+  const normProgress = el("span", { testid: "ld-norm-progress" });
+  let normBusy = false;
+  const normRun = (label: string, job: (progress: (f: number, m: string) => void) => Promise<string | void>) => {
+    normBusy = true;
+    normProgress.textContent = "";
+    return run(label, (progress) => job((f, m) => {
+      progress(f, m);
+      normProgress.textContent = `${stageText(t, m)} ${Math.round(100 * f)} %`;
+    })).finally(() => {
+      normBusy = false;
+      render();
+    });
+  };
+  /** 押せないボタンは薄くする。 */
+  const dim = (...buttons: HTMLButtonElement[]) => buttons.forEach((b) => (b.style.opacity = b.disabled ? "0.45" : ""));
+
   const loadRefs = () =>
     session.references().then((r) => {
       refs = r;
@@ -781,11 +798,12 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     nameInput.oninput = () => {
       normName = nameInput.value;
       registerButton.disabled = working || full || !nameInput.value.trim();
+      dim(registerButton);
     };
     const cautions = registerCautions(c);
     const full = list.length >= MAX_REFERENCES;
     const doRegister = () =>
-      void run(t("帯の強さを測っています", "Measuring band strengths"), async (progress) => {
+      void normRun(t("帯の強さを測っています", "Measuring band strengths"), async (progress) => {
         normRegisterAsked = false;
         const ref = await session.registerReference(nameInput.value, progress);
         normName = null;
@@ -803,6 +821,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
         } else doRegister();
       });
     registerButton.disabled = working || full || !nameInput.value.trim();
+    dim(registerButton);
     const cautionText = {
       "kernel-not-known-smooth": t("この系列の再構成関数が軟らかい関数かどうかを、プラグインは確かめられません。基準には軟らかい関数の系列を使ってください。", "The plugin cannot confirm that this series uses a soft kernel. Use a soft-kernel series as the reference."),
       "thick-slice": t("スライス厚が 2.5 mm を超えています。", "The slice thickness exceeds 2.5 mm."),
@@ -827,11 +846,12 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     picker.disabled = working;
     const bad = chosen ? session.referenceMismatches(chosen) : [];
     const runButton = button(t("正規化した値を計算", "Compute normalized values"), "ld-norm-run", () =>
-      void run(t("再構成関数の違いを正規化しています", "Normalizing"), async (progress) => {
+      void normRun(t("再構成関数の違いを正規化しています", "Normalizing"), async (progress) => {
         await session.normalize(chosen!, ensureAx() ?? 0, progress);
         return t("正規化した値を表の右に足しました（原値はそのままです）。", "Normalized values were added to the right of the table (original values are unchanged).");
       }));
     runButton.disabled = working || !chosen || bad.length > 0;
+    dim(runButton);
     const chosenRows: (Node | null)[] = chosen
       ? [
           note(`${t("基準", "Reference")}: ${conditionLine(chosen, chosen.pixelMm)} / ${t("登録", "registered")} ${chosen.createdAt.slice(0, 10)}`, COLORS.text, "ld-norm-chosen"),
@@ -867,6 +887,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
                   render();
                 });
                 renameButton.disabled = del.disabled = working;
+                dim(renameButton, del);
                 return row(rename, renameButton, del);
               })(),
         ]
@@ -897,7 +918,12 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       list.length
         ? row(picker, runButton)
         : note(t("基準の記録はまだありません。軟らかい再構成関数の系列で解析してから、上の「この系列を基準として登録」を押してください。", "No reference records yet. Analyze a soft-kernel series and press “Register this series as a reference” above."), COLORS.muted, "ld-norm-empty"),
-      list.length ? note(t("計算には 1 系列あたり 0.5〜4 分かかります（上の「取り消し」で止められます）。", "This takes 0.5 to 4 minutes per series (you can cancel above).")) : null,
+      list.length ? note(t("計算には 1 系列あたり 0.5〜4 分かかります（計算中に出る「中止」で止められます）。", "This takes 0.5 to 4 minutes per series (you can cancel while it runs).")) : null,
+      normBusy
+        ? row(
+            note(t("計算中です。", "Computing."), COLORS.text, "ld-norm-busy"), normProgress,
+            button(t("中止", "Cancel"), "ld-norm-cancel", () => session.cancel()))
+        : null,
       ...chosenRows,
       ...result,
     );
