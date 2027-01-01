@@ -7,6 +7,7 @@ import { dicomDate, type PatientInfo, sexLabel } from "../core/patient";
 import { FUSION_STOPS, GAS_STOPS, renderSlice, type ViewMode } from "../core/render";
 import { renderVr3d, VIEW_PRESETS, type View3d } from "../core/volume3d";
 import { withMiddleBottom, withMiddleTop, zoneSliceRanges } from "../core/zones";
+import { NORM_CITATION } from "../core/kernelNorm";
 import { defaultName, MAX_REFERENCES, NAME_MAX, type NormMismatch, type NormReference, registerCautions } from "../core/normReference";
 import { mismatches, REGION_NAMES, sameNormalization, thresholdText } from "../core/report";
 import { type EnvProblem, guessRole, PLUGIN_VERSION, Refusal, sessionFor } from "../host/session";
@@ -766,6 +767,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
           "参考値です。基準の系列と同じ装置・スライス厚でだけ意味があります。公開データ（1 機種・スライス厚 1.25 mm・8 例）では、鋭い関数と軟らかい関数の LAA% の差が、評価用の 4 例で平均 13.7 → 0.9 ポイント、方式の選定に使った 4 例で平均 14.8 → 3.2 ポイント（最大 6.8）でした。逐次近似・深層学習の再構成と、経時の追跡では確かめていません。",
           "Reference values only, meaningful only for the same scanner and slice thickness as the reference. On public data (one scanner, 1.25 mm, 8 cases) the sharp-minus-soft LAA% difference went from a mean of 13.7 to 0.9 points in 4 evaluation cases and from 14.8 to 3.2 points (max 6.8) in the 4 cases used to choose the method. Not verified for iterative or deep-learning reconstruction, or for follow-up over time.",
         ), COLORS.warn, "ld-norm-caution"),
+        note(`${t("帯に分ける方法の出典（基準値は使っていません）", "Source of the band decomposition (its reference values are not used)")}: ${NORM_CITATION}`),
         ...children);
     if (refs === null) return box(note(t("基準の記録を読んでいます。", "Loading reference records.")));
     if (refs === "error") return box(note(t("基準の記録を読めませんでした。本体を更新するか、窓を開き直してください。", "Could not read the reference records. Update the application or reopen this window."), COLORS.error, "ld-norm-error"));

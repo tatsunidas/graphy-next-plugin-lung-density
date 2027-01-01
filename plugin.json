@@ -66,7 +66,7 @@
     },
     {
       "name": "get_results",
-      "description": "Return the lung densitometry results already computed for the displayed series (read only).",
+      "description": "Return the lung densitometry results already computed for the displayed series (read only). Includes kernel-normalized reference values when they were computed in the panel.",
       "effect": "read",
       "parameters": {
         "type": "object",

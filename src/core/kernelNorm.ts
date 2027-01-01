@@ -17,6 +17,8 @@
  */
 import { isLung } from "./labels";
 
+/** 帯に分ける方法と反復の出典（基準値は使っていない）。 */
+export const NORM_CITATION = "Gallardo-Estrella L, et al. Eur Radiol 2016;26:478-486, doi:10.1007/s00330-015-3824-y";
 /** 方法の名前（記録に残す。計算の中身を変えたら名前を変える）。 */
 export const NORM_METHOD = "band-energy-lung3d-v1";
 /** ガウシアンの σ [ボクセル]。 */

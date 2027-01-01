@@ -2,6 +2,7 @@
 import type { SrMeasurementGroup } from "../../graphy-plugin";
 import type { Conditions, Warning } from "./conditions";
 import type { DensityResult, RegionStats, Threshold } from "./indices";
+import { NORM_CITATION } from "./kernelNorm";
 import type { NormReference } from "./normReference";
 import type { TracheaAir } from "./tracheaAir";
 import type { ZoneBoundaries } from "./zones";
@@ -77,7 +78,7 @@ export function normText(n: NormReport): string {
   const u = (v: string | number | null, unit = "") => (v === null ? "unknown" : `${v}${unit}`);
   return `${n.method}; band energies matched to reference "${ref.name}" [${ref.energies.map((e) => e.toFixed(2)).join(", ")}] HU ` +
     `(manufacturer=${u(ref.manufacturer)}; model=${u(ref.model)}; kernel=${u(ref.kernel)}; thickness=${u(ref.sliceThicknessMm, " mm")}; pixel=${ref.pixelMm.toFixed(3)} mm); ` +
-    `iterations=${n.iterations}; reference values only, original values are reported alongside`;
+    `iterations=${n.iterations}; band decomposition after ${NORM_CITATION} (its reference values are not used); reference values only, original values are reported alongside`;
 }
 
 export function toCsv(r: Report): string {
