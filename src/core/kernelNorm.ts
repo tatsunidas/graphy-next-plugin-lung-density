@@ -23,6 +23,8 @@ export interface NormOptions {
   dim: "2d" | "3d";
   /** direct: 各 σ を原画像に掛ける。cascade: 前の段の出力に順に掛ける。 */
   chain: "direct" | "cascade";
+  /** image: 像の全体でぼかす（肺の外の値も混ざる）。lung: 肺の中のボクセルだけでぼかす。省略は image。 */
+  support?: "image" | "lung";
   reference?: readonly number[];
   maxIterations?: number;
   onProgress?: (fraction: number) => void;
@@ -141,38 +143,76 @@ export function effectiveSigmas(chain: "direct" | "cascade"): number[] {
   return SIGMAS.map((x) => Math.sqrt((sum += x * x)));
 }
 
+/** ぼかした像を 1 段ずつ作る。ガウシアンは重ねると σ の 2 乗が足されるので、前の段の像に「足りない分」だけを掛ける。 */
+class LevelChain {
+  private cur: { data: Float32Array; dims: Dims };
+  private factor = 1;
+  private i = 0;
+  private readonly sig: number[];
+  constructor(data: Float32Array, private readonly dims: Dims, private readonly o: Pick<NormOptions, "dim" | "chain">) {
+    this.cur = { data: new Float32Array(data), dims };
+    this.sig = effectiveSigmas(o.chain);
+  }
+  /** 次の段の像（元の格子の大きさ）。 */
+  next(): Float32Array {
+    const i = ++this.i;
+    // 前の段（実効 σ = sig[i-1]）が十分ぼけていれば、もう一段間引く
+    if (this.sig[i - 1]! / this.factor >= DECIMATE_FROM_SIGMA) {
+      this.cur = decimate(this.cur.data, this.cur.dims);
+      this.factor *= 2;
+    }
+    const step = Math.sqrt(this.sig[i]! ** 2 - this.sig[i - 1]! ** 2);
+    const c = this.cur;
+    blurAxis(c.data, c.data, c.dims, 0, step / this.factor);
+    blurAxis(c.data, c.data, c.dims, 1, step / this.factor);
+    if (this.o.dim === "3d") blurAxis(c.data, c.data, c.dims, 2, step);
+    // 元の格子に戻す
+    let full = c.data;
+    let d = c.dims;
+    for (let f = this.factor; f > 1; f /= 2) {
+      const target: Dims = f === 2 ? this.dims : [(this.dims[0] + 1) >> 1, (this.dims[1] + 1) >> 1, this.dims[2]];
+      full = upsample(full, d, target);
+      d = target;
+    }
+    return full;
+  }
+}
+
 /**
  * ぼかした像 L_1..L_5 を順に作って fn に渡す（fn(i, L_i)。L_i は元の格子の大きさで、次の呼び出しまで有効）。
- * ガウシアンは重ねると σ の 2 乗が足されるので、前の段の像に「足りない分」だけを掛ける。
+ * support が "lung" のときは、mask が 0 でないボクセルだけを使ってぼかす
+ * （L = G*(I·M) / G*M。肺の外の値を混ぜない。mask が 0 の所の値は意味を持たない）。
  */
 export function forEachLevel(
   data: Float32Array,
   dims: Dims,
-  o: Pick<NormOptions, "dim" | "chain">,
+  o: Pick<NormOptions, "dim" | "chain" | "support">,
   fn: (i: number, level: Float32Array) => void,
+  mask?: Uint8Array,
 ): void {
-  const sig = effectiveSigmas(o.chain);
-  let cur: { data: Float32Array; dims: Dims } = { data: new Float32Array(data), dims };
-  let factor = 1;
-  for (let i = 1; i < sig.length; i++) {
-    // 前の段（実効 σ = sig[i-1]）が十分ぼけていれば、もう一段間引く
-    if (sig[i - 1]! / factor >= DECIMATE_FROM_SIGMA) {
-      cur = decimate(cur.data, cur.dims);
-      factor *= 2;
+  if (o.support !== "lung") {
+    const chain = new LevelChain(data, dims, o);
+    for (let i = 1; i < SIGMAS.length; i++) fn(i, chain.next());
+    return;
+  }
+  if (!mask) throw new Error("mask-required");
+  const n = data.length;
+  const masked = new Float32Array(n);
+  const weight = new Float32Array(n);
+  for (let p = 0; p < n; p++)
+    if (mask[p]) {
+      masked[p] = data[p]!;
+      weight[p] = 1;
     }
-    const step = Math.sqrt(sig[i]! ** 2 - sig[i - 1]! ** 2);
-    blurAxis(cur.data, cur.data, cur.dims, 0, step / factor);
-    blurAxis(cur.data, cur.data, cur.dims, 1, step / factor);
-    if (o.dim === "3d") blurAxis(cur.data, cur.data, cur.dims, 2, step);
-    // 元の格子に戻す
-    let full = cur.data;
-    let d = cur.dims;
-    for (let f = factor; f > 1; f /= 2) {
-      const target: Dims = f === 2 ? dims : [(dims[0] + 1) >> 1, (dims[1] + 1) >> 1, dims[2]];
-      full = upsample(full, d, target);
-      d = target;
-    }
-    fn(i, full);
+  const num = new LevelChain(masked, dims, o);
+  const den = new LevelChain(weight, dims, o);
+  // next() が返す配列は次の段の元になるので、書き換えずに別の配列に入れる
+  const level = new Float32Array(n);
+  for (let i = 1; i < SIGMAS.length; i++) {
+    const a = num.next();
+    const b = den.next();
+    for (let p = 0; p < n; p++) level[p] = mask[p] && b[p]! > 1e-6 ? a[p]! / b[p]! : data[p]!;
+    fn(i, level);
   }
 }
 
@@ -208,32 +248,44 @@ function pass(
   out.fill(0);
   const energies: number[] = [];
   let flat = false;
-  forEachLevel(input, dims, o, (i, cur) => {
-    if (flat) return;
-    const e = bandStd(prev, cur, mask);
-    energies.push(e);
-    if (!(e > 0)) {
-      flat = true;
-      return;
-    }
-    const lambda = reference[i - 1]! / e;
-    for (let p = 0; p < n; p++) out[p] = out[p]! + lambda * (prev[p]! - cur[p]!);
-    prev.set(cur);
-    tick();
-  });
+  forEachLevel(
+    input,
+    dims,
+    o,
+    (i, cur) => {
+      if (flat) return;
+      const e = bandStd(prev, cur, mask);
+      energies.push(e);
+      if (!(e > 0)) {
+        flat = true;
+        return;
+      }
+      const lambda = reference[i - 1]! / e;
+      for (let p = 0; p < n; p++) out[p] = out[p]! + lambda * (prev[p]! - cur[p]!);
+      prev.set(cur);
+      tick();
+    },
+    mask,
+  );
   if (flat) return null;
   for (let p = 0; p < n; p++) out[p] = out[p]! + prev[p]!;
   return energies;
 }
 
 /** 帯の強さ e_1..e_5 を測る（mask が 0 でないボクセルの標準偏差）。像は書き換えない。 */
-export function measureBands(data: Float32Array, mask: Uint8Array, dims: Dims, o: Pick<NormOptions, "dim" | "chain">): number[] {
+export function measureBands(data: Float32Array, mask: Uint8Array, dims: Dims, o: Pick<NormOptions, "dim" | "chain" | "support">): number[] {
   const prev = new Float32Array(data);
   const energies: number[] = [];
-  forEachLevel(data, dims, o, (_i, cur) => {
-    energies.push(bandStd(prev, cur, mask));
-    prev.set(cur);
-  });
+  forEachLevel(
+    data,
+    dims,
+    o,
+    (_i, cur) => {
+      energies.push(bandStd(prev, cur, mask));
+      prev.set(cur);
+    },
+    mask,
+  );
   return energies;
 }
 
@@ -267,7 +319,8 @@ export function normalizeKernel(data: Float32Array, labels: Uint8Array, dims: Di
   if (data.length !== nx * ny * nz || labels.length !== data.length) throw new Error("size-mismatch");
   const reference = o.reference ?? REFERENCE_ENERGIES;
   const maxIterations = o.maxIterations ?? MAX_ITERATIONS;
-  const margin = Math.ceil(3 * SIGMAS[SIGMAS.length - 1]!);
+  // 肺の外の値を使うのは support が image のときだけ
+  const margin = o.support === "lung" ? 0 : Math.ceil(3 * SIGMAS[SIGMAS.length - 1]!);
   const box = lungBox(labels, dims, margin, o.dim === "3d" ? margin : 0);
   if (!box) return { ok: false, reason: "no-lung", iterations: 0, energies: [] };
 

@@ -199,6 +199,34 @@ describe("normalizeKernel", () => {
     expect(shiftUniform).toBeLessThan(shiftWalled / 5);
   });
 
+  it("肺の中だけでぼかす方式（support: lung）は、肺の外の値に左右されず、胸壁に囲まれていても平均 CT 値の動きが小さい", () => {
+    const LUNG_ONLY = { ...OPT, support: "lung" } as const;
+    const mean = (d: Float32Array, c: ReturnType<typeof chest>) => computeDensity(d, c.labels, c.grid).regions[0]!.meanHu;
+    const c = chest(-860);
+    const walled = addNoise(c.data, c.labels, 150, 9);
+    const image = normalizeKernel(walled, c.labels, c.dims, OPT);
+    const lung = normalizeKernel(walled, c.labels, c.dims, LUNG_ONLY);
+    if (!image.ok || !lung.ok) throw new Error("not ok");
+    const shiftImage = Math.abs(mean(image.data, c) - mean(walled, c));
+    const shiftLung = Math.abs(mean(lung.data, c) - mean(walled, c));
+    expect(shiftLung).toBeLessThan(shiftImage / 5);
+    // 帯の強さは基準値の ±5% に入る
+    const e = measureBands(lung.data, mask(c.labels), c.dims, LUNG_ONLY);
+    e.forEach((x, i) => expect(Math.abs(REFERENCE_ENERGIES[i]! / x - 1)).toBeLessThanOrEqual(LAMBDA_TOLERANCE + 1e-6));
+    // 肺の外の値を変えても、肺の中の結果は同じ。肺の外は書き換えない
+    const other = walled.map((v, p) => (c.labels[p] ? v : 500));
+    const again = normalizeKernel(other, c.labels, c.dims, LUNG_ONLY);
+    if (!again.ok) throw new Error(again.reason);
+    for (let p = 0; p < walled.length; p++) {
+      if (c.labels[p]) expect(again.data[p]).toBe(lung.data[p]);
+      else expect(again.data[p]).toBe(500);
+    }
+    // 対照: 像の全体でぼかす方式は、肺の外の値で結果が変わる
+    const imageOther = normalizeKernel(other, c.labels, c.dims, OPT);
+    if (!imageOther.ok) throw new Error(imageOther.reason);
+    expect(Math.abs(mean(imageOther.data, c) - mean(image.data, c))).toBeGreaterThan(5);
+  });
+
   it("処理範囲（肺を囲む箱＋余白）の外は入力のまま", () => {
     const dims: Dims = [260, 40, 3];
     const data = new Float32Array(260 * 40 * 3);
