@@ -5,7 +5,7 @@
 import { flagText, type Tr, warningText } from "../ui/text";
 import { type PatientInfo, sexLabel } from "./patient";
 import { REFERENCES, REFERENCE_THRESHOLD_HU, position } from "./references";
-import { REGION_NAMES, type Report, thresholdText } from "./report";
+import { normText, REGION_NAMES, type Report, thresholdText } from "./report";
 import { GAS_STOPS } from "./render";
 import type { Plane } from "./planes";
 
@@ -109,10 +109,19 @@ export function reportHtml(t: Tr, d: ReportDocument): string {
   const c = r.conditions;
   const unit = (v: number | null, u: string) => (v === null ? null : `${v} ${u}`);
   const warnings = [...r.warnings.map((w) => warningText(t, w)), ...d.flags.map((f) => flagText(t, f))];
+  const n = r.normalized;
+  const normById = new Map(n?.regions.map((x) => [x.id, x]));
   const regions = r.density.regions.map((x) => [
     t(REGION_NAMES[x.id]?.ja ?? x.id, REGION_NAMES[x.id]?.en ?? x.id),
     num(x.volumeMl, 0), num(x.laaVolumeMl, 0), num(x.laaPercent), String(x.perc15), String(x.perc1), num(x.meanHu, 0), num(x.gasFraction, 3),
+    ...(n ? [num(normById.get(x.id)?.laaPercent), normById.has(x.id) ? String(normById.get(x.id)!.perc15) : "—"] : []),
   ]);
+  const normNote = n
+    ? `<p class="note">${esc(t(
+        `「正規化後」は、再構成関数の違いを小さくするために、肺の中の模様の強さを基準の記録「${n.reference.name}」に合わせてから数え直した参考値（原値は置き換えていない）。基準の系列と同じ装置・スライス厚でだけ意味がある。`,
+        `"Normalized" values are reference values recomputed after matching the strength of the lung texture to the reference record "${n.reference.name}", to reduce the effect of the reconstruction kernel (original values are not replaced). They are meaningful only for the same scanner and slice thickness as the reference series.`,
+      ))}</p>`
+    : "";
   const prov = r.provenance;
   const method = {
     "lobes-ai": t("AI による肺葉の分割", "AI lobe segmentation"),
@@ -164,7 +173,8 @@ ${pairs([
   ])}
 ${warnings.length ? `<ul>${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
 <h2>${esc(t("結果", "Results"))}（${esc(t("低吸収域", "LAA"))} ${esc(thresholdText(r.density.threshold))}）</h2>
-${table([t("領域", "Region"), t("容積 mL", "Volume mL"), t("低吸収域 mL", "LAA mL"), t("低吸収域 %", "LAA %"), "Perc15 HU", "Perc1 HU", t("平均 HU", "Mean HU"), t("Gas Fraction 平均", "Mean Gas Fraction")], regions)}
+${table([t("領域", "Region"), t("容積 mL", "Volume mL"), t("低吸収域 mL", "LAA mL"), t("低吸収域 %", "LAA %"), "Perc15 HU", "Perc1 HU", t("平均 HU", "Mean HU"), t("Gas Fraction 平均", "Mean Gas Fraction"), ...(n ? [t("低吸収域 % 正規化後", "LAA % normalized"), t("Perc15 HU 正規化後", "Perc15 HU normalized")] : [])], regions)}
+${normNote}
 <h2>${esc(t("CT 値の分布", "HU histograms"))}</h2>
 ${(() => {
     const hs = r.density.sideHistograms;
@@ -183,6 +193,7 @@ ${pairs([
     [t("肺野（上・中・下）", "Zones (upper / middle / lower)"), zonesJa(t, r.density.zones)],
     [t("パーセンタイル", "Percentile"), t("整数の CT 値に対する最近順位法", "nearest rank on integer HU")],
     ["Gas Fraction", t("肺のボクセルの CT 値 ÷ (−1000) の平均（単位なし）", "mean of voxel HU ÷ (−1000) over the lung (unitless)")],
+    ...(n ? ([[t("再構成関数の正規化", "Kernel normalization"), normText(n)]] as [string, string][]) : []),
     [t("ボクセル", "Voxel"), `${prov.voxelMm.map((v) => v.toFixed(3)).join(" × ")} mm`],
     [t("気管内の空気", "Tracheal air"), r.tracheaAir ? `${num(r.tracheaAir.meanHu)} HU（SD ${num(r.tracheaAir.sdHu)}）` : t("測定していない", "not measured")],
     [t("プラグイン", "Plugin"), `vis-lung-density ${prov.pluginVersion}`],

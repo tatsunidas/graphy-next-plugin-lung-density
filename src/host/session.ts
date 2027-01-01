@@ -9,12 +9,15 @@ import { type PatientInfo, parsePatient } from "../core/patient";
 import { drawGuides, lungRichestPosition, type Plane, planeMap, type PlaneImage, type Position, renderPlane } from "../core/planes";
 import { FUSION_STOPS, GAS_STOPS, type ViewMode } from "../core/render";
 import { reportHtml, type ReportDocument } from "../core/reportHtml";
-import { type Method, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
+import { NORM_METHOD } from "../core/kernelNorm";
+import { makeReference, MAX_REFERENCES, NAME_MAX, type NormReference, parseReferences, referenceMismatches, SETTINGS_KEY } from "../core/normReference";
+import { type Method, type NormReport, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
 import { type TracheaAir } from "../core/tracheaAir";
 import { checkBoundaries, lungExtent, type ZoneBoundaries } from "../core/zones";
 import { buildVr3d, type Vr3d } from "../core/volume3d";
 import type { DensityResult } from "../core/indices";
 import { type Tr } from "../ui/text";
+import type { NormPreview } from "../worker/handle";
 import { Cancelled, runTask, type Running } from "./worker";
 
 declare const __PLUGIN_VERSION__: string | undefined;
@@ -83,6 +86,10 @@ export class SeriesState {
   confirmed = false;
   threshold: Threshold = { ...DEFAULT_THRESHOLD };
   density: DensityResult | null = null;
+  /** 再構成関数の正規化をした値（今の density と同じしきい値・肺野の境界で計算したもの）。 */
+  norm: { report: NormReport; energiesBefore: number[]; preview: NormPreview } | null = null;
+  /** 断面内の画素の大きさ [mm]。ボリュームを Worker に渡している間・読み直す前も使えるように控える。 */
+  pixelMm: number | null = null;
   tracheaAir: TracheaAir | null = null;
   conditions: Conditions = { ...EMPTY_CONDITIONS };
   conditionsRead = false;
@@ -142,6 +149,7 @@ export class Session {
     if (!v.indexToWorld.every(Number.isFinite)) throw new Refusal("no-geometry");
     if (!isAxial(v)) throw new Refusal("not-axial");
     this.s.volume = v;
+    this.s.pixelMm = v.spacing[0];
     return v;
   }
 
@@ -178,6 +186,7 @@ export class Session {
     this.s.flags = flags;
     this.s.confirmed = false;
     this.s.density = null;
+    this.s.norm = null;
     this.s.zonesManual = null;
     this.s.position = null;
   }
@@ -366,10 +375,93 @@ export class Session {
     const r = await this.runDensity(threshold, onProgress);
     this.s.threshold = { ...threshold };
     this.s.density = r.density;
+    this.s.norm = null; // しきい値・肺野の境界が変わりうるので、正規化後の値は計算し直してもらう
     // 分岐部が分からない抽出では、気管とした所が気管とは限らないので使わない
     const carinaKnown = !this.s.flags.includes("no-carina") && !this.s.flags.includes("no-trachea");
     this.s.tracheaAir = carinaKnown ? r.tracheaAir : null;
     return r.density;
+  }
+
+  // ---- 再構成関数の正規化 ----------------------------------------------------
+
+  async references(): Promise<NormReference[]> {
+    return parseReferences(await this.host.loadSettings());
+  }
+
+  /** 他の設定は残して、基準の記録だけを書き換える。 */
+  private async saveReferences(change: (list: NormReference[]) => NormReference[]): Promise<NormReference[]> {
+    const settings = await this.host.loadSettings();
+    const next = change(parseReferences(settings));
+    const r = await this.host.saveSettings({ ...settings, [SETTINGS_KEY]: next });
+    if (!r.ok) throw new Refusal("settings-failed", r.error ?? "");
+    return next;
+  }
+
+  private grid(v: PluginVolume) {
+    return { dims: v.dims, indexToWorld: v.indexToWorld };
+  }
+
+  /** この系列の帯の強さを測って、基準の記録に足す。 */
+  async registerReference(name: string, onProgress: Progress): Promise<NormReference> {
+    if (!this.s.labels || !this.s.density) throw new Refusal("not-measured");
+    if (!name.trim()) throw new Refusal("norm-name-empty");
+    if ((await this.references()).length >= MAX_REFERENCES) throw new Refusal("norm-full");
+    const v = await this.ensureVolume(onProgress);
+    const pixelMm = v.spacing[0];
+    // 肺のラベルは写しを渡す（取り消しても抽出の結果を失わない）
+    const r = await this.work({ type: "bands", data: v.data, labels: this.s.labels.slice(), grid: this.grid(v) }, onProgress);
+    if (r.type !== "bands") throw new Error("unexpected");
+    if (!r.energies) throw new Refusal("norm-flat-band");
+    const ref = makeReference(name, r.energies, this.s.conditions, pixelMm, new Date());
+    await this.saveReferences((list) => {
+      if (list.length >= MAX_REFERENCES) throw new Refusal("norm-full");
+      return [...list, ref];
+    });
+    return ref;
+  }
+
+  async renameReference(id: string, name: string): Promise<void> {
+    const trimmed = name.trim().slice(0, NAME_MAX);
+    if (!trimmed) throw new Refusal("norm-name-empty");
+    await this.saveReferences((list) => list.map((x) => (x.id === id ? { ...x, name: trimmed } : x)));
+  }
+
+  async deleteReference(id: string): Promise<void> {
+    await this.saveReferences((list) => list.filter((x) => x.id !== id));
+  }
+
+  /** 基準の記録と、この系列の条件の食い違い（空なら正規化できる）。 */
+  referenceMismatches(ref: NormReference) {
+    return referenceMismatches(ref, this.s.conditions, this.s.pixelMm ?? NaN);
+  }
+
+  /** 選んだ基準の記録に合わせて正規化し、%LAA と Perc15 を数え直す（原値は変えない）。 */
+  async normalize(ref: NormReference, previewK: number, onProgress: Progress): Promise<void> {
+    if (!this.s.labels || !this.s.density) throw new Refusal("not-measured");
+    const v = await this.ensureVolume(onProgress);
+    const mismatch = referenceMismatches(ref, this.s.conditions, v.spacing[0]);
+    if (mismatch.length) throw new Refusal("norm-conditions", mismatch.join(","));
+    const k = Math.min(v.dims[2] - 1, Math.max(0, Math.round(previewK)));
+    const r = await this.work({
+      type: "normalize", data: v.data, labels: this.s.labels.slice(), grid: this.grid(v), reference: ref.energies,
+      threshold: this.s.threshold, zones: this.s.zonesManual, previewK: k,
+    }, onProgress);
+    if (r.type !== "normalize") throw new Error("unexpected");
+    if (!r.ok) {
+      this.s.norm = null;
+      throw new Refusal(`norm-${r.reason}`);
+    }
+    const { name, energies, manufacturer, model, kernel, sliceThicknessMm, pixelMm } = ref;
+    this.s.norm = {
+      report: {
+        method: NORM_METHOD,
+        reference: { name, energies, manufacturer, model, kernel, sliceThicknessMm, pixelMm },
+        iterations: r.iterations,
+        regions: r.density.regions.map(({ id, laaPercent, perc15 }) => ({ id, laaPercent, perc15 })),
+      },
+      energiesBefore: r.energiesBefore,
+      preview: r.preview,
+    };
   }
 
   /** 肺野の境界を指定して指標だけ計算し直す（null で既定の 3 等分に戻す。抽出はやり直さない）。 */
@@ -396,6 +488,7 @@ export class Session {
     if (!this.s.density || !this.s.volume) throw new Refusal("not-measured");
     return {
       density: this.s.density,
+      ...(this.s.norm ? { normalized: this.s.norm.report } : {}),
       provenance: {
         pluginVersion: PLUGIN_VERSION,
         method: this.s.method,

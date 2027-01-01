@@ -7,7 +7,8 @@ import { dicomDate, type PatientInfo, sexLabel } from "../core/patient";
 import { FUSION_STOPS, GAS_STOPS, renderSlice, type ViewMode } from "../core/render";
 import { renderVr3d, VIEW_PRESETS, type View3d } from "../core/volume3d";
 import { withMiddleBottom, withMiddleTop, zoneSliceRanges } from "../core/zones";
-import { mismatches, REGION_NAMES, thresholdText } from "../core/report";
+import { defaultName, MAX_REFERENCES, NAME_MAX, type NormMismatch, type NormReference, registerCautions } from "../core/normReference";
+import { mismatches, REGION_NAMES, sameNormalization, thresholdText } from "../core/report";
 import { type EnvProblem, guessRole, PLUGIN_VERSION, Refusal, sessionFor } from "../host/session";
 import { button, COLORS, el, input, note, row, select, table } from "./dom";
 import { drawHistogram, HIST_COLORS, type HistId } from "./histogram";
@@ -46,6 +47,13 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
   const roles = new Map<string, number>();
   const reportInput = { findings: "", author: "" };
   const threshold = { ...s.threshold };
+  /** 再構成関数の正規化の基準の記録（null は読み込み中、"error" は読めなかった）。 */
+  let refs: NormReference[] | "error" | null = null;
+  let normRefId = "";
+  /** 利用者が書き換えた登録名（null なら撮影条件から作った既定）。 */
+  let normName: string | null = null;
+  let normRegisterAsked = false;
+  let normDeleteAsked = false;
   /** 描画のたびに作り直す、キャンバスへの描き込み。Ax のスライダーは Ax に関わるものだけを描き直す。 */
   let painters: (() => void)[] = [];
   /** 描画のあと（要素が画面に付いてから）に走らせるもの。ヒストグラムの幅の取得と VR の取り付け。 */
@@ -585,14 +593,17 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       [d.zones?.source === "manual" ? t("肺野（利用者が境界を指定）", "Zones (boundaries set manually)") : t("肺野（両肺の上端〜下端の高さを 3 等分）", "Zones (equal thirds of the craniocaudal extent of both lungs)"), ["right-upper", "right-middle", "right-lower", "left-upper", "left-middle", "left-lower"]],
     ];
     const cell = `border:1px solid ${COLORS.line};padding:2px 8px`;
-    const head = [t("領域", "Region"), t("容積 (mL)", "Volume (mL)"), t("低吸収域 (mL)", "LAA (mL)"), `LAA% (${thresholdText(d.threshold)})`, "Perc15 (HU)", "Perc1 (HU)", t("平均 (HU)", "Mean (HU)"), t("Gas Fraction 平均", "Mean Gas Fraction")];
+    const head = [t("領域", "Region"), t("容積 (mL)", "Volume (mL)"), t("低吸収域 (mL)", "LAA (mL)"), `LAA% (${thresholdText(d.threshold)})`, "Perc15 (HU)", "Perc1 (HU)", t("平均 (HU)", "Mean (HU)"), t("Gas Fraction 平均", "Mean Gas Fraction"),
+      ...(s.norm ? [t("LAA% 正規化後", "LAA% normalized"), t("Perc15 正規化後 (HU)", "Perc15 normalized (HU)")] : [])];
+    const normById = new Map(s.norm?.report.regions.map((r) => [r.id, r]));
     const rows: HTMLElement[] = [el("tr", {}, ...head.map((h) => el("th", { textContent: h, style: `${cell};text-align:left;color:${COLORS.muted}` })))];
     for (const [title, ids] of groups) {
       const present = ids.map((id) => byId.get(id)).filter((r): r is NonNullable<typeof r> => !!r);
       if (!present.length) continue;
       rows.push(el("tr", {}, el("td", { textContent: title, colSpan: head.length, style: `${cell};background:${COLORS.bg};color:${COLORS.muted};font-weight:bold` })));
       for (const r of present) {
-        const values = [name(r.id), fmt(r.volumeMl, 0), fmt(r.laaVolumeMl, 0), fmt(r.laaPercent), String(r.perc15), String(r.perc1), fmt(r.meanHu, 0), fmt(r.gasFraction, 3)];
+        const values = [name(r.id), fmt(r.volumeMl, 0), fmt(r.laaVolumeMl, 0), fmt(r.laaPercent), String(r.perc15), String(r.perc1), fmt(r.meanHu, 0), fmt(r.gasFraction, 3),
+          ...(s.norm ? [fmt(normById.get(r.id)?.laaPercent), normById.has(r.id) ? String(normById.get(r.id)!.perc15) : "—"] : [])];
         rows.push(el("tr", {}, ...values.map((v, i) => el("td", { textContent: v, style: `${cell}${i ? ";text-align:right" : ";white-space:nowrap"}${i === 7 ? ";font-weight:bold" : ""}` }))));
       }
     }
@@ -693,7 +704,201 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
         : []),
       ...zonesBlock(),
       ...histogramBlock(),
+      normBlock(),
     ];
+  }
+
+  // ---- 再構成関数の正規化 -------------------------------------------------------
+
+  const loadRefs = () =>
+    session.references().then((r) => {
+      refs = r;
+      if (!r.some((x) => x.id === normRefId)) normRefId = "";
+    }).catch(() => {
+      refs = "error";
+    }).then(render);
+
+  const mismatchText = (m: NormMismatch): string => ({
+    manufacturer: t("メーカーが違うか、不明です", "the manufacturer differs or is unknown"),
+    model: t("機種が違うか、不明です", "the scanner model differs or is unknown"),
+    thickness: t("スライス厚の差が 0.1 mm を超えるか、不明です", "the slice thickness differs by more than 0.1 mm or is unknown"),
+    pixel: t("画素の大きさの差が 20% を超えます", "the pixel size differs by more than 20%"),
+  })[m];
+
+  const conditionLine = (c: { manufacturer: string | null; model: string | null; kernel: string | null; sliceThicknessMm: number | null }, pixelMm: number | null) => {
+    const u = t("不明", "unknown");
+    return `${c.manufacturer ?? u} / ${c.model ?? u} / ${t("再構成関数", "kernel")} ${c.kernel ?? u} / ${t("スライス厚", "thickness")} ${c.sliceThicknessMm === null ? u : `${c.sliceThicknessMm} mm`} / ${t("画素", "pixel")} ${pixelMm === null ? u : `${pixelMm.toFixed(3)} mm`}`;
+  };
+
+  /** 正規化の前後の、同じ横断面（肺の表示条件: 中心 −600 HU・幅 1500 HU）。 */
+  function normPreview(): Node | null {
+    const p = s.norm?.preview;
+    if (!p) return null;
+    const one = (data: Float32Array, caption: string, testid: string) => {
+      const canvas = canvasFor(p.width, p.height, 1, testid);
+      painters.push(() => {
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        const image = ctx.createImageData(p.width, p.height);
+        for (let i = 0; i < data.length; i++) {
+          const g = Math.max(0, Math.min(255, Math.round(((data[i]! + 1350) / 1500) * 255)));
+          image.data[4 * i] = image.data[4 * i + 1] = image.data[4 * i + 2] = g;
+          image.data[4 * i + 3] = 255;
+        }
+        ctx.putImageData(image, 0, 0);
+      });
+      return el("div", { style: "flex:1 1 200px;min-width:0" }, canvas, note(caption));
+    };
+    return el("div", { testid: "ld-norm-preview", style: "display:flex;gap:8px;flex-wrap:wrap" },
+      one(p.original, `${t("原画像", "Original")}（Ax ${stackNo(p.k)}）`, "ld-norm-before"),
+      one(p.normalized, t("正規化後（肺の中だけが変わります）", "Normalized (only the lung interior changes)"), "ld-norm-after"));
+  }
+
+  function normBlock(): Node {
+    const box = (...children: (Node | null)[]) =>
+      el("div", { testid: "ld-norm", style: `background:${COLORS.panel};border:1px solid ${COLORS.line};border-radius:6px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;margin-top:6px` },
+        el("div", { textContent: t("再構成関数の違いの正規化（参考値）", "Reconstruction-kernel normalization (reference values)"), style: "font-weight:bold" }),
+        note(t(
+          "鋭い再構成関数の画像は雑音が多く、低吸収域の割合が大きく出ます。ここでは、肺の中の模様の強さ（細かさで分けた 5 つの帯）を、同じ装置・同じスライス厚の軟らかい再構成関数の系列（基準）に合わせてから、LAA% と Perc15 を数え直します。原値は変えず、表の右に並べます。",
+          "Images from sharp kernels are noisier and give a larger LAA%. Here the strength of the lung texture (five bands by scale) is matched to a soft-kernel series from the same scanner and slice thickness (the reference), and LAA% and Perc15 are recomputed. Original values are kept and shown alongside.",
+        )),
+        note(t(
+          "参考値です。基準の系列と同じ装置・スライス厚でだけ意味があります。公開データ（1 機種・スライス厚 1.25 mm・8 例）では、鋭い関数と軟らかい関数の LAA% の差が、評価用の 4 例で平均 13.7 → 0.9 ポイント、方式の選定に使った 4 例で平均 14.8 → 3.2 ポイント（最大 6.8）でした。逐次近似・深層学習の再構成と、経時の追跡では確かめていません。",
+          "Reference values only, meaningful only for the same scanner and slice thickness as the reference. On public data (one scanner, 1.25 mm, 8 cases) the sharp-minus-soft LAA% difference went from a mean of 13.7 to 0.9 points in 4 evaluation cases and from 14.8 to 3.2 points (max 6.8) in the 4 cases used to choose the method. Not verified for iterative or deep-learning reconstruction, or for follow-up over time.",
+        ), COLORS.warn, "ld-norm-caution"),
+        ...children);
+    if (refs === null) return box(note(t("基準の記録を読んでいます。", "Loading reference records.")));
+    if (refs === "error") return box(note(t("基準の記録を読めませんでした。本体を更新するか、窓を開き直してください。", "Could not read the reference records. Update the application or reopen this window."), COLORS.error, "ld-norm-error"));
+    const list = refs;
+    const c = s.conditions;
+    const pixelMm = s.pixelMm;
+    const here = note(`${t("この系列", "This series")}: ${conditionLine(c, pixelMm)}`, COLORS.text, "ld-norm-here");
+
+    // 1. 登録
+    const nameInput = input({ type: "text", testid: "ld-norm-name", value: normName ?? defaultName(c), maxLength: NAME_MAX, style: "flex:1 1 200px" });
+    nameInput.oninput = () => {
+      normName = nameInput.value;
+      registerButton.disabled = working || full || !nameInput.value.trim();
+    };
+    const cautions = registerCautions(c);
+    const full = list.length >= MAX_REFERENCES;
+    const doRegister = () =>
+      void run(t("帯の強さを測っています", "Measuring band strengths"), async (progress) => {
+        normRegisterAsked = false;
+        const ref = await session.registerReference(nameInput.value, progress);
+        normName = null;
+        normRefId = "";
+        await loadRefs();
+        return t(`基準として登録しました: ${ref.name}`, `Registered as a reference: ${ref.name}`);
+      });
+    const registerButton = button(
+      normRegisterAsked ? t("確かめたので登録する", "I checked; register") : t("この系列を基準として登録", "Register this series as a reference"),
+      "ld-norm-register",
+      () => {
+        if (cautions.length && !normRegisterAsked) {
+          normRegisterAsked = true;
+          render();
+        } else doRegister();
+      });
+    registerButton.disabled = working || full || !nameInput.value.trim();
+    const cautionText = {
+      "kernel-not-known-smooth": t("この系列の再構成関数が軟らかい関数かどうかを、プラグインは確かめられません。基準には軟らかい関数の系列を使ってください。", "The plugin cannot confirm that this series uses a soft kernel. Use a soft-kernel series as the reference."),
+      "thick-slice": t("スライス厚が 2.5 mm を超えています。", "The slice thickness exceeds 2.5 mm."),
+    };
+    const askRow = normRegisterAsked
+      ? [
+          ...cautions.map((x) => note(cautionText[x], COLORS.warn)),
+          row(registerButton, button(t("やめる", "Cancel"), "ld-norm-register-cancel", () => {
+            normRegisterAsked = false;
+            render();
+          })),
+        ]
+      : [row(t("名前", "Name"), nameInput, registerButton)];
+
+    // 2. 選んで計算
+    const chosen = list.find((x) => x.id === normRefId) ?? null;
+    const picker = select("ld-norm-ref", [["", t("— 選ばない（正規化しない）—", "— none (no normalization) —")], ...list.map((x): [string, string] => [x.id, x.name])], normRefId, (v) => {
+      normRefId = v;
+      normDeleteAsked = false;
+      render();
+    });
+    picker.disabled = working;
+    const bad = chosen ? session.referenceMismatches(chosen) : [];
+    const runButton = button(t("正規化した値を計算", "Compute normalized values"), "ld-norm-run", () =>
+      void run(t("再構成関数の違いを正規化しています", "Normalizing"), async (progress) => {
+        await session.normalize(chosen!, ensureAx() ?? 0, progress);
+        return t("正規化した値を表の右に足しました（原値はそのままです）。", "Normalized values were added to the right of the table (original values are unchanged).");
+      }));
+    runButton.disabled = working || !chosen || bad.length > 0;
+    const chosenRows: (Node | null)[] = chosen
+      ? [
+          note(`${t("基準", "Reference")}: ${conditionLine(chosen, chosen.pixelMm)} / ${t("登録", "registered")} ${chosen.createdAt.slice(0, 10)}`, COLORS.text, "ld-norm-chosen"),
+          note(`${t("基準の帯の強さ（細かい帯から、HU）", "Reference band strengths (fine to coarse, HU)")}: ${chosen.energies.map((e) => e.toFixed(1)).join(" / ")}`),
+          bad.length
+            ? note(`${t("条件外のため計算できません", "Outside the conditions; cannot compute")}: ${bad.map(mismatchText).join(t("、", "; "))}${t("。同じ装置・同じスライス厚の系列で登録した基準を選んでください。", ". Choose a reference registered from a series with the same scanner and slice thickness.")}`, COLORS.error, "ld-norm-mismatch")
+            : null,
+          normDeleteAsked
+            ? row(
+                note(t(`基準の記録「${chosen.name}」を削除します（1 件。元に戻せません）。`, `Delete the reference record "${chosen.name}" (1 record; cannot be undone).`), COLORS.warn),
+                button(t("やめる", "Cancel"), "ld-norm-delete-cancel", () => {
+                  normDeleteAsked = false;
+                  render();
+                }),
+                button(t("削除する", "Delete"), "ld-norm-delete-confirm", () =>
+                  void run(t("削除しています", "Deleting"), async () => {
+                    normDeleteAsked = false;
+                    await session.deleteReference(chosen.id);
+                    normRefId = "";
+                    await loadRefs();
+                    return t("基準の記録を削除しました。", "Deleted the reference record.");
+                  })))
+            : (() => {
+                const rename = input({ type: "text", testid: "ld-norm-rename", value: chosen.name, maxLength: NAME_MAX, style: "flex:1 1 160px" });
+                const renameButton = button(t("名前を変える", "Rename"), "ld-norm-rename-apply", () =>
+                  void run(t("保存しています", "Saving"), async () => {
+                    await session.renameReference(chosen.id, rename.value);
+                    await loadRefs();
+                    return t("名前を変えました。", "Renamed.");
+                  }));
+                const del = button(t("この基準を削除…", "Delete this reference…"), "ld-norm-delete", () => {
+                  normDeleteAsked = true;
+                  render();
+                });
+                renameButton.disabled = del.disabled = working;
+                return row(rename, renameButton, del);
+              })(),
+        ]
+      : [];
+
+    // 結果
+    const n = s.norm;
+    const all = s.density!.regions[0]!;
+    const nAll = n?.report.regions.find((x) => x.id === "all");
+    const result: (Node | null)[] = n && nAll
+      ? [
+          note(
+            t(
+              `正規化後（基準: ${n.report.reference.name}、反復 ${n.report.iterations} 回）: 全肺 LAA% ${fmt(nAll.laaPercent)}（原値 ${fmt(all.laaPercent)}）、Perc15 ${nAll.perc15} HU（原値 ${all.perc15} HU）`,
+              `Normalized (reference: ${n.report.reference.name}, ${n.report.iterations} iterations): both lungs LAA% ${fmt(nAll.laaPercent)} (original ${fmt(all.laaPercent)}), Perc15 ${nAll.perc15} HU (original ${all.perc15} HU)`,
+            ), COLORS.text, "ld-norm-result"),
+          note(`${t("この系列の帯の強さ（正規化の前、HU）", "Band strengths of this series before normalization (HU)")}: ${n.energiesBefore.map((e) => e.toFixed(1)).join(" / ")}`),
+          normPreview(),
+        ]
+      : [];
+
+    return box(
+      here,
+      el("div", { textContent: t("1. 基準を登録する（軟らかい再構成関数の系列を開いて行います）", "1. Register a reference (from a soft-kernel series)"), style: "font-weight:bold" }),
+      ...askRow,
+      full ? note(t(`基準の記録は ${MAX_REFERENCES} 件までです。使わないものを削除してください。`, `Up to ${MAX_REFERENCES} reference records. Delete unused ones.`), COLORS.warn, "ld-norm-full") : null,
+      el("div", { textContent: t("2. 基準を選んで、この系列の正規化した値を出す", "2. Choose a reference and compute normalized values for this series"), style: "font-weight:bold" }),
+      list.length
+        ? row(picker, runButton)
+        : note(t("基準の記録はまだありません。軟らかい再構成関数の系列で解析してから、上の「この系列を基準として登録」を押してください。", "No reference records yet. Analyze a soft-kernel series and press “Register this series as a reference” above."), COLORS.muted, "ld-norm-empty"),
+      list.length ? note(t("計算には 1 系列あたり 0.5〜4 分かかります（上の「取り消し」で止められます）。", "This takes 0.5 to 4 minutes per series (you can cancel above).")) : null,
+      ...chosenRows,
+      ...result,
+    );
   }
 
   function compareTab(): Node[] {
@@ -703,12 +908,16 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       const current = s.density ? await session.currentRecord() : null;
       const value = (r: (typeof records)[number], id: string, key: "laaPercent" | "perc15" | "volumeMl", d: number) => fmt(r.regions.find((x) => x.id === id)?.[key], d);
       const list = [...records].sort((a, b) => String(a.studyDate ?? "").localeCompare(String(b.studyDate ?? "")));
-      const line = (r: (typeof records)[number], label: string) => [label, thresholdText(r.threshold), value(r, "all", "laaPercent", 1), value(r, "right", "laaPercent", 1), value(r, "left", "laaPercent", 1), value(r, "all", "perc15", 0), value(r, "all", "volumeMl", 0)];
+      // 正規化後の列は、今回が正規化されているときだけ。各行は、今回と同じ方法・同じ基準の値のときだけ値を出す
+      const norm = current?.normalized;
+      const normCell = (r: (typeof records)[number]) => (sameNormalization(r.normalized, norm) ? fmt(r.normalized!.regions.find((x) => x.id === "all")?.laaPercent, 1) : "—");
+      const line = (r: (typeof records)[number], label: string) => [label, thresholdText(r.threshold), value(r, "all", "laaPercent", 1), value(r, "right", "laaPercent", 1), value(r, "left", "laaPercent", 1), value(r, "all", "perc15", 0), value(r, "all", "volumeMl", 0), ...(norm ? [normCell(r)] : [])];
       const rows = list.map((r) => line(r, r.studyDate ?? t("日付不明", "no date")));
       if (current) rows.push(line(current, t("今回（未保存を含む）", "current")));
       holder.replaceChildren();
       if (!records.length) holder.append(note(t("この患者の保存した記録はまだありません。", "No saved records for this patient.")));
-      if (rows.length) holder.append(table("ld-history", [t("検査日", "Study date"), t("しきい値", "Threshold"), t("全肺 LAA%", "LAA% all"), t("右", "R"), t("左", "L"), "Perc15", t("肺容積 mL", "Volume mL")], rows));
+      if (rows.length) holder.append(table("ld-history", [t("検査日", "Study date"), t("しきい値", "Threshold"), t("全肺 LAA%", "LAA% all"), t("右", "R"), t("左", "L"), "Perc15", t("肺容積 mL", "Volume mL"), ...(norm ? [t("全肺 LAA% 正規化後", "LAA% all, normalized")] : [])], rows));
+      if (norm) holder.append(note(t(`「正規化後」の列は、今回と同じ基準（${norm.reference.name} の値）で正規化した記録だけに値を出します。`, `The “normalized” column shows a value only for records normalized with the same reference values as the current one (${norm.reference.name}).`), COLORS.muted, "ld-history-norm-note"));
       if (current) {
         for (const r of list.filter((x) => x.seriesUid !== target.seriesUid)) {
           const m = mismatches(r, current);
@@ -842,6 +1051,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
   });
 
   render();
+  void loadRefs();
   void session.loadPatient().then((p) => {
     patient = p;
     renderHeader();

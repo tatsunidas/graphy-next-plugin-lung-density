@@ -16,8 +16,9 @@ function open(host: PluginHost): Session {
 
 const round = (v: number, d = 2) => Number(v.toFixed(d));
 
-function summary(session: Session, d: DensityResult) {
+function summary(session: Session, d: DensityResult, withNorm = false) {
   const s = session.s;
+  const n = withNorm ? s.norm?.report : undefined;
   return {
     ok: true,
     researchUseOnly: true,
@@ -29,6 +30,20 @@ function summary(session: Session, d: DensityResult) {
     zones: d.zones ? { source: d.zones.source, upperMiddleZmm: round(d.zones.upperMidMm, 1), middleLowerZmm: round(d.zones.midLowerMm, 1) } : null,
     columns: ["region", "laaPercent", "perc15HU", "volumeMl", "meanHU", "gasFraction"],
     rows: d.regions.map((r) => [r.id, round(r.laaPercent), r.perc15, Math.round(r.volumeMl), Math.round(r.meanHu), round(r.gasFraction, 3)]),
+    // 再構成関数の正規化をした値（画面で計算したときだけ。原値は上の rows のまま）
+    ...(n
+      ? {
+          kernelNormalized: {
+            referenceValuesOnly: true,
+            method: n.method,
+            referenceName: n.reference.name,
+            referenceBandEnergiesHU: n.reference.energies.map((e) => round(e)),
+            iterations: n.iterations,
+            columns: ["region", "laaPercent", "perc15HU"],
+            rows: n.regions.map((r) => [r.id, round(r.laaPercent), r.perc15]),
+          },
+        }
+      : {}),
   };
 }
 
@@ -68,7 +83,7 @@ export const aiTools: Record<string, (args: Record<string, unknown>, host: Plugi
     guarded(async () => {
       const session = open(host);
       if (!session.s.density) return { ok: false, reason: "not-measured" };
-      return summary(session, session.s.density);
+      return summary(session, session.s.density, true);
     }),
 
   get_histogram: (_args, host) =>

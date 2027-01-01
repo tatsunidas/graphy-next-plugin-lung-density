@@ -2,7 +2,7 @@
 /** 画面を実際に開き、既定のまま（分割の方式だけ簡易へ切り替えて）最後まで操作する。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { aiTools } from "../src/ai/tools";
-import { forgetStates } from "../src/host/session";
+import { forgetStates, sessionFor } from "../src/host/session";
 import { activate } from "../src/ui";
 import { phantom, type PhantomOptions } from "./phantom";
 
@@ -33,8 +33,35 @@ HTMLCanvasElement.prototype.toBlob = function (done: BlobCallback) {
 };
 HTMLCanvasElement.prototype.toDataURL = () => "data:image/png;base64,AAAA";
 
-function fakeHost(o: PhantomOptions & { modality?: string; env?: object; unit?: string } = {}) {
+/** 再現できる正規乱数。 */
+function gaussian(seed: number): () => number {
+  let a = seed >>> 0;
+  const u = () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (((t ^ (t >>> 14)) >>> 0) + 0.5) / 4294967296;
+  };
+  return () => Math.sqrt(-2 * Math.log(u())) * Math.cos(2 * Math.PI * u());
+}
+
+type HostOptions = PhantomOptions & {
+  modality?: string; env?: object; unit?: string; seriesUid?: string;
+  /** 肺の中に足す雑音の標準偏差 [HU]（順に足す。軟らかい関数・鋭い関数に相当する系列を作る）。 */
+  noise?: number[];
+  /** 本体の「プラグイン全体の設定」（複数の窓で共有する）。 */
+  settings?: { value: Record<string, unknown> };
+};
+
+function fakeHost(o: HostOptions = {}) {
   const p = phantom(o);
+  const inLung = p.data.map((v) => (v === -850 ? 1 : 0));
+  (o.noise ?? []).forEach((sd, n) => {
+    const g = gaussian(100 + n);
+    for (let i = 0; i < p.data.length; i++) if (inLung[i]) p.data[i] = p.data[i]! + sd * g();
+  });
+  const settings = o.settings ?? { value: {} };
   const [nx, ny, nz] = p.grid.dims;
   const m = p.grid.indexToWorld;
   const worldToIndex = [1 / m[0]!, 0, 0, -m[3]! / m[0]!, 0, 1 / m[5]!, 0, -m[7]! / m[5]!, 0, 0, 1 / m[10]!, -m[11]! / m[10]!, 0, 0, 0, 1];
@@ -42,7 +69,7 @@ function fakeHost(o: PhantomOptions & { modality?: string; env?: object; unit?: 
   const log = (name: string, x: unknown) => (calls[name] ??= []).push(x);
   let store: string | null = null;
   const target = {
-    tileId: "t1", patientKey: "PK", studyUid: "1.1", studyDate: "20261201", seriesUid: "1.2", seriesLabel: "CHEST", imageId: "x",
+    tileId: "t1", patientKey: "PK", studyUid: "1.1", studyDate: "20261201", seriesUid: o.seriesUid ?? "1.2", seriesLabel: "CHEST", imageId: "x",
     sopInstanceUid: "1.3", apiBase: "", kind: "image", sliceIndex: 76, sliceCount: nz, modality: o.modality ?? "CT",
   };
   const host = {
@@ -68,6 +95,9 @@ function fakeHost(o: PhantomOptions & { modality?: string; env?: object; unit?: 
     file: { saveAs: async (x: unknown) => (log("saveAs", x), { ok: true, filePath: "/out" }) },
     loadStore: async () => ({ json: store, version: 1 }),
     saveStore: async (json: string) => ((store = json), { ok: true }),
+    // 書いたものは文字列にして読み直す（保存できない値が混じっていないかを見る）
+    loadSettings: async () => JSON.parse(JSON.stringify(settings.value)),
+    saveSettings: async (value: Record<string, unknown>) => ((settings.value = JSON.parse(JSON.stringify(value))), log("saveSettings", value), { ok: true }),
     compute: {
       runJob: async (job: { inputs: unknown[] }) => {
         log("runJob", job);
@@ -76,7 +106,7 @@ function fakeHost(o: PhantomOptions & { modality?: string; env?: object; unit?: 
       status: async () => [],
     },
   };
-  return { host: host as never, calls, target, store: () => store };
+  return { host: host as never, calls, target, store: () => store, settings };
 }
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.querySelector<T>(`[data-testid="${id}"]`);
@@ -488,5 +518,184 @@ describe("AI ツール", () => {
     await done();
     expect(calls.sr).toBeUndefined();
     expect(status()).toContain("タイルの検査が変わった");
+  });
+});
+
+describe("再構成関数の正規化", () => {
+  const tags = (o: Record<string, string>) => async () => ({ ok: true, json: async () => Object.entries(o).map(([name, value]) => ({ depth: 0, name, value })) });
+  const scanner = { Manufacturer: "GE MEDICAL SYSTEMS", ManufacturerModelName: "LightSpeed16", SliceThickness: "1.25" };
+  const header = () => Array.from($("ld-results")!.querySelectorAll("th")).map((x) => x.textContent);
+  const allRow = () => Array.from($("ld-results")!.querySelectorAll("tr")).find((r) => r.firstChild?.textContent === "全肺")!;
+  const cells = () => Array.from(allRow().querySelectorAll("td")).map((x) => x.textContent!);
+  const lastCsv = (calls: Record<string, unknown[]>) => new TextDecoder().decode((calls.saveAs!.at(-1) as { bytes: Uint8Array }).bytes);
+
+  async function analyze(f: ReturnType<typeof fakeHost>) {
+    document.body.innerHTML = "";
+    activate(f.host);
+    $<HTMLInputElement>("ld-mode-classic")!.click();
+    click("ld-run");
+    await done();
+    await vi.waitFor(() => expect($("ld-norm-here")).not.toBeNull());
+  }
+
+  it("既定のまま（基準なし）: 表も CSV も今までと同じで、次の一手の案内が出る", { timeout: 60000 }, async () => {
+    const f = fakeHost({ noise: [20] });
+    await analyze(f);
+    expect($("ld-norm-empty")!.textContent).toContain("この系列を基準として登録");
+    expect($("ld-norm-ref")).toBeNull();
+    expect($("ld-norm-run")).toBeNull();
+    expect($("ld-norm-caution")!.textContent).toContain("参考値");
+    expect(header()).toHaveLength(8);
+    click("ld-out-csv");
+    await done();
+    expect(lastCsv(f.calls)).not.toMatch(/normaliz/i);
+    expect(await aiTools.get_results!({}, f.host)).not.toHaveProperty("kernelNormalized");
+  });
+
+  it("登録 → 別の系列で選んで計算 → 表・CSV・記録・読み取りツールに足される。原値は変わらない", { timeout: 180000 }, async () => {
+    const settings = { value: { keep: "me" } as Record<string, unknown> };
+    vi.stubGlobal("fetch", tags({ ...scanner, ConvolutionKernel: "STANDARD" }));
+    const softHost = fakeHost({ noise: [20], settings, seriesUid: "1.2" });
+    await analyze(softHost);
+    expect($<HTMLInputElement>("ld-norm-name")!.value).toBe("LightSpeed16 / STANDARD / 1.25 mm");
+    click("ld-norm-register");
+    await done();
+    expect(status()).toContain("基準として登録しました");
+    const saved = settings.value.normReferences as { name: string; energies: number[]; pixelMm: number }[];
+    expect(saved).toHaveLength(1);
+    expect(settings.value.keep).toBe("me"); // 他の設定は残す
+    expect(saved[0]).toMatchObject({ name: "LightSpeed16 / STANDARD / 1.25 mm", pixelMm: 2, kernel: "STANDARD" });
+    // 白色雑音（SD 20）の最も細かい帯の理論値は約 19.6 HU
+    expect(saved[0]!.energies[0]!).toBeGreaterThan(18);
+    expect(saved[0]!.energies[0]!).toBeLessThan(21);
+    expect(JSON.stringify(settings.value)).not.toMatch(/SECRET|PK|1\.2"/);
+    const softLaa = Number(cells()[3]);
+
+    // 基準にした系列そのものを選んで計算しても、値は変わらない（反復 0 回）
+    $<HTMLSelectElement>("ld-norm-ref")!.value = saved.length ? (settings.value.normReferences as { id: string }[])[0]!.id : "";
+    $<HTMLSelectElement>("ld-norm-ref")!.dispatchEvent(new Event("change"));
+    expect($("ld-norm-mismatch")).toBeNull();
+    click("ld-norm-run");
+    await done();
+    expect($("ld-norm-result")!.textContent).toContain("反復 0 回");
+    expect(Number(cells()[8])).toBe(softLaa);
+
+    // 鋭い関数に相当する系列（同じ形に細かい雑音を足したもの）
+    vi.stubGlobal("fetch", tags({ ...scanner, ConvolutionKernel: "LUNG" }));
+    const sharpHost = fakeHost({ noise: [20, 60], settings, seriesUid: "1.9" });
+    await analyze(sharpHost);
+    expect(header()).toHaveLength(8);
+    const before = cells();
+    const sharpLaa = Number(before[3]);
+    expect(sharpLaa - softLaa).toBeGreaterThan(3); // 雑音で増えている（検査が空振りでない）
+    const picker = $<HTMLSelectElement>("ld-norm-ref")!;
+    expect(picker.value).toBe(""); // 既定は選ばない
+    expect($<HTMLButtonElement>("ld-norm-run")!.disabled).toBe(true);
+    picker.value = picker.options[1]!.value;
+    picker.dispatchEvent(new Event("change"));
+    expect($("ld-norm-chosen")!.textContent).toContain("STANDARD");
+    expect($<HTMLButtonElement>("ld-norm-run")!.disabled).toBe(false);
+    click("ld-norm-run");
+    await done();
+    expect(status()).toContain("原値はそのまま");
+
+    expect(header().slice(8)).toEqual(["LAA% 正規化後", "Perc15 正規化後 (HU)"]);
+    const after = cells();
+    expect(after.slice(0, 8)).toEqual(before); // 原値の列は同じ
+    const normLaa = Number(after[8]);
+    expect(Math.abs(normLaa - softLaa)).toBeLessThan((sharpLaa - softLaa) / 5);
+    expect($("ld-norm-result")!.textContent).toMatch(/反復 [1-9]\d* 回/);
+    // 前後の断面: 肺の中は変わり、肺の外は同じ
+    const a = pixels("ld-norm-before");
+    const b = pixels("ld-norm-after");
+    let changed = 0;
+    for (let i = 0; i < a.length; i += 4) if (a[i] !== b[i]) changed++;
+    expect(changed).toBeGreaterThan(500);
+    expect(a[0]).toBe(b[0]);
+
+    // 読み取りツールは画面と同じ値
+    const tool = (await aiTools.get_results!({}, sharpHost.host)) as { rows: unknown[][]; kernelNormalized: { rows: unknown[][]; method: string; referenceName: string; referenceBandEnergiesHU: number[] } };
+    expect(tool.rows[0]![1]).toBeCloseTo(sharpLaa, 1);
+    expect(tool.kernelNormalized.rows[0]![0]).toBe("all");
+    expect(Number((tool.kernelNormalized.rows[0]![1] as number).toFixed(1))).toBe(normLaa);
+    expect(String(tool.kernelNormalized.rows[0]![2])).toBe(after[9]);
+    expect(tool.kernelNormalized.referenceName).toBe(saved[0]!.name);
+    expect(JSON.stringify(tool).length).toBeLessThan(4096);
+    expect(JSON.stringify(tool)).not.toMatch(/SECRET/);
+
+    // CSV と記録
+    click("ld-out-csv");
+    await done();
+    const csv = lastCsv(sharpHost.calls);
+    expect(csv.split("\r\n")[0]).toContain("laa_percent_kernel_normalized");
+    expect(csv).toContain("# kernel_normalization: band-energy-lung3d-v1");
+    click("ld-tab-compare");
+    await vi.waitFor(() => expect($("ld-history")).not.toBeNull());
+    expect($("ld-history")!.textContent).toContain("正規化後");
+    click("ld-save-record");
+    await done();
+    const record = JSON.parse(sharpHost.store()!).records[0];
+    expect(record.normalized.reference.energies).toEqual(saved[0]!.energies);
+    expect(record.regions[0].laaPercent).toBeCloseTo(sharpLaa, 1);
+
+    // しきい値を変えて計算し直すと、正規化後の値は消える（古い値を残さない）
+    click("ld-tab-results");
+    $<HTMLInputElement>("ld-threshold")!.value = "-910";
+    $<HTMLInputElement>("ld-threshold")!.dispatchEvent(new Event("change"));
+    click("ld-recompute");
+    await done();
+    expect(header()).toHaveLength(8);
+    expect($("ld-norm-result")).toBeNull();
+  });
+
+  it("条件外の基準では押せず、理由が出る。削除は確認してから", { timeout: 60000 }, async () => {
+    const ref = { id: "r1", name: "別の装置", energies: [50, 36, 32, 23, 17], method: "band-energy-lung3d-v1", manufacturer: "GE MEDICAL SYSTEMS", model: "LightSpeed16", kernel: "STANDARD", sliceThicknessMm: 1.25, pixelMm: 0.7, createdAt: "2027-01-01T00:00:00Z" };
+    const settings = { value: { normReferences: [ref, { ...ref, id: "broken", energies: [1, 2, 3] }] } as Record<string, unknown> };
+    vi.stubGlobal("fetch", tags({ ...scanner, SliceThickness: "5", ConvolutionKernel: "LUNG" }));
+    const f = fakeHost({ noise: [20], settings });
+    await analyze(f);
+    const picker = $<HTMLSelectElement>("ld-norm-ref")!;
+    expect(picker.options).toHaveLength(2); // 壊れた記録は出さない
+    picker.value = "r1";
+    picker.dispatchEvent(new Event("change"));
+    expect($("ld-norm-mismatch")!.textContent).toContain("スライス厚");
+    expect($("ld-norm-mismatch")!.textContent).toContain("画素の大きさ");
+    expect($("ld-norm-mismatch")!.textContent).not.toContain("メーカー");
+    expect($<HTMLButtonElement>("ld-norm-run")!.disabled).toBe(true);
+    click("ld-norm-run");
+    expect($("ld-progress")!.style.display).toBe("none");
+    expect(header()).toHaveLength(8);
+    // 画面を通さずに呼んでも、条件外では計算しない
+    await expect(sessionFor(f.host, f.target as never).normalize(ref, 0, () => {})).rejects.toMatchObject({ code: "norm-conditions" });
+    expect(header()).toHaveLength(8);
+
+    // 登録の前の確認（軟らかい関数と確かめられない・厚いスライス）
+    click("ld-norm-register");
+    expect(f.calls.saveSettings).toBeUndefined();
+    expect($("ld-norm")!.textContent).toContain("軟らかい関数かどうか");
+    expect($("ld-norm")!.textContent).toContain("2.5 mm");
+    click("ld-norm-register-cancel");
+    expect($<HTMLInputElement>("ld-norm-name")).not.toBeNull();
+
+    // 削除: 1 回目は確認だけ。やめると残る
+    click("ld-norm-delete");
+    expect($("ld-norm")!.textContent).toContain("「別の装置」を削除します");
+    expect(f.calls.saveSettings).toBeUndefined();
+    click("ld-norm-delete-cancel");
+    click("ld-norm-delete");
+    click("ld-norm-delete-confirm");
+    await done();
+    await vi.waitFor(() => expect($("ld-norm-empty")).not.toBeNull());
+    expect(settings.value.normReferences).toEqual([]);
+  });
+
+  it("肺の中に模様が無い系列は登録できない（値を作らない）", { timeout: 60000 }, async () => {
+    vi.stubGlobal("fetch", tags({ ...scanner, ConvolutionKernel: "STANDARD" }));
+    const f = fakeHost();
+    await analyze(f);
+    click("ld-norm-register");
+    await done();
+    expect(status()).toContain("模様が無い");
+    expect(f.calls.saveSettings).toBeUndefined();
   });
 });

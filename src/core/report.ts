@@ -2,6 +2,7 @@
 import type { SrMeasurementGroup } from "../../graphy-plugin";
 import type { Conditions, Warning } from "./conditions";
 import type { DensityResult, RegionStats, Threshold } from "./indices";
+import type { NormReference } from "./normReference";
 import type { TracheaAir } from "./tracheaAir";
 import type { ZoneBoundaries } from "./zones";
 
@@ -16,8 +17,19 @@ export interface Provenance {
   voxelMm: [number, number, number];
 }
 
+/** 再構成関数の正規化をした値（参考値）。原値は置き換えない。 */
+export interface NormReport {
+  /** 方法の名前（計算の中身を変えたら変わる）。 */
+  method: string;
+  reference: Pick<NormReference, "name" | "energies" | "manufacturer" | "model" | "kernel" | "sliceThicknessMm" | "pixelMm">;
+  iterations: number;
+  regions: Pick<RegionStats, "id" | "laaPercent" | "perc15">[];
+}
+
 export interface Report {
   density: DensityResult;
+  /** 正規化していなければ無い。 */
+  normalized?: NormReport;
   provenance: Provenance;
   conditions: Conditions;
   warnings: Warning[];
@@ -59,10 +71,23 @@ export function zonesText(z: ZoneBoundaries | null): string {
   return `${how}; upper/middle boundary z=${z.upperMidMm.toFixed(1)} mm, middle/lower boundary z=${z.midLowerMm.toFixed(1)} mm (LPS z)`;
 }
 
+/** 正規化の方法の説明（英語。CSV と SR に書く）。 */
+export function normText(n: NormReport): string {
+  const ref = n.reference;
+  const u = (v: string | number | null, unit = "") => (v === null ? "unknown" : `${v}${unit}`);
+  return `${n.method}; band energies matched to reference "${ref.name}" [${ref.energies.map((e) => e.toFixed(2)).join(", ")}] HU ` +
+    `(manufacturer=${u(ref.manufacturer)}; model=${u(ref.model)}; kernel=${u(ref.kernel)}; thickness=${u(ref.sliceThicknessMm, " mm")}; pixel=${ref.pixelMm.toFixed(3)} mm); ` +
+    `iterations=${n.iterations}; reference values only, original values are reported alongside`;
+}
+
 export function toCsv(r: Report): string {
-  const lines = [["region", "voxels", "volume_mL", "laa_volume_mL", "laa_percent", "perc15_HU", "perc1_HU", "mean_HU", "gas_fraction"].join(",")];
+  const n = r.normalized;
+  const byId = new Map(n?.regions.map((x) => [x.id, x]));
+  const lines = [["region", "voxels", "volume_mL", "laa_volume_mL", "laa_percent", "perc15_HU", "perc1_HU", "mean_HU", "gas_fraction", ...(n ? ["laa_percent_kernel_normalized", "perc15_HU_kernel_normalized"] : [])].join(",")];
   for (const x of r.density.regions) {
-    lines.push([q(REGION_NAMES[x.id]?.en ?? x.id), x.voxels, f(x.volumeMl, 1), f(x.laaVolumeMl, 1), f(x.laaPercent), x.perc15, x.perc1, f(x.meanHu, 1), f(x.gasFraction, 4)].join(","));
+    const nx = byId.get(x.id);
+    lines.push([q(REGION_NAMES[x.id]?.en ?? x.id), x.voxels, f(x.volumeMl, 1), f(x.laaVolumeMl, 1), f(x.laaPercent), x.perc15, x.perc1, f(x.meanHu, 1), f(x.gasFraction, 4),
+      ...(n ? [f(nx?.laaPercent), nx ? String(nx.perc15) : ""] : [])].join(","));
   }
   const p = r.provenance;
   lines.push(
@@ -77,6 +102,7 @@ export function toCsv(r: Report): string {
     `# acquisition: ${conditionsText(r.conditions)}`,
     `# warnings: ${r.warnings.join(" ") || "none"}`,
     `# trachea_air_HU: ${r.tracheaAir ? `${f(r.tracheaAir.meanHu, 1)} (SD ${f(r.tracheaAir.sdHu, 1)}, n=${r.tracheaAir.voxels})` : "not measured"}`,
+    ...(n ? [`# kernel_normalization: ${normText(n)}`] : []),
     `# plugin: vis-lung-density ${p.pluginVersion}`,
   );
   return "﻿" + lines.join("\r\n") + "\r\n";
@@ -86,6 +112,7 @@ const HU_UCUM = "[hnsf'U]";
 
 export function srGroups(r: Report, seriesUid: string): SrMeasurementGroup[] {
   const name = `LAA% (${thresholdText(r.density.threshold)})`;
+  const byId = new Map(r.normalized?.regions.map((x) => [x.id, x]));
   const groups: SrMeasurementGroup[] = r.density.regions.map((x) => ({
     trackingId: `lung ${x.id}`,
     findingText: REGION_NAMES[x.id]?.en ?? x.id,
@@ -94,6 +121,7 @@ export function srGroups(r: Report, seriesUid: string): SrMeasurementGroup[] {
       { type: "percent", name, value: x.laaPercent },
       { type: "volume", value: x.volumeMl, unit: "mL" },
       { type: "meanValue", value: x.meanHu, unit: HU_UCUM },
+      ...(byId.has(x.id) ? [{ type: "percent" as const, name: `${name}, kernel-normalized (reference only)`, value: byId.get(x.id)!.laaPercent }] : []),
     ],
   }));
   return groups;
@@ -108,6 +136,13 @@ export function srFindings(r: Report, reader = ""): { label: string; text: strin
     { label: "Segmentation", text: `${p.method} (${p.methodDetail}); visually confirmed: ${p.visuallyConfirmed ? "yes" : "no"}` },
     { label: "Zones", text: zonesText(r.density.zones) },
     { label: "Acquisition", text: conditionsText(r.conditions) },
+    ...(r.normalized
+      ? [{
+          label: "Kernel normalization",
+          text: `${normText(r.normalized)}. ` + r.normalized.regions.filter((x) => ["all", "right", "left"].includes(x.id))
+            .map((x) => `${REGION_NAMES[x.id]!.en}: LAA% ${x.laaPercent.toFixed(2)}, Perc15 ${x.perc15} HU`).join("; "),
+        }]
+      : []),
     { label: "Note", text: `vis-lung-density ${p.pluginVersion}. Research use only; not for diagnosis.` },
     ...(reader.trim() ? [{ label: "Reader findings", text: reader.trim() }] : []),
   ];
@@ -127,6 +162,13 @@ export interface SavedRecord {
   regions: Pick<RegionStats, "id" | "laaPercent" | "perc15" | "volumeMl">[];
   /** 肺野の境界の決め方。古い記録には無い（定義が分からない）。 */
   zoneSource?: ZoneBoundaries["source"];
+  /** 再構成関数の正規化をした値（していなければ無い）。 */
+  normalized?: NormReport;
+}
+
+/** 2 つの記録の正規化後の値を比べられるか（同じ方法・同じ基準の値）。 */
+export function sameNormalization(a: NormReport | undefined, b: NormReport | undefined): boolean {
+  return !!a && !!b && a.method === b.method && a.reference.energies.length === b.reference.energies.length && a.reference.energies.every((e, i) => e === b.reference.energies[i]);
 }
 
 export function toRecord(r: Report, studyDate: string | null, seriesUid: string, savedAt: string): SavedRecord {
@@ -141,6 +183,7 @@ export function toRecord(r: Report, studyDate: string | null, seriesUid: string,
     conditions: r.conditions,
     regions: r.density.regions.map(({ id, laaPercent, perc15, volumeMl }) => ({ id, laaPercent, perc15, volumeMl })),
     ...(r.density.zones ? { zoneSource: r.density.zones.source } : {}),
+    ...(r.normalized ? { normalized: r.normalized } : {}),
   };
 }
 
