@@ -1,47 +1,52 @@
 /**
  * 再構成関数の違いの正規化（周波数の帯ごとに強さをそろえる）。
- * 出典: Gallardo-Estrella L, et al. Eur Radiol 2016;26:478-486 (doi:10.1007/s00330-015-3824-y) の Appendix A1。
+ * 方法の出典: Gallardo-Estrella L, et al. Eur Radiol 2016;26:478-486 (doi:10.1007/s00330-015-3824-y) の Appendix A1。
  * - 帯: L_σ を「σ のガウシアンでぼかした像」（L_0 = 原画像）として、F_i = L_σ(i-1) − L_σ(i)（i = 1..5）、F_6 = L_σ(5)。
  * - 帯の強さ e_i: 肺の中のボクセルでの F_i の標準偏差 [HU]。
  * - 正規化: I_N = F_6 + Σ λ_i F_i、λ_i = r_i / e_i。全部の λ_i が 1 ± 0.05 に入るまで繰り返す。
- * 論文に書かれていない点（ガウシアンの次元、掛け方、反復の上限、端の扱い）は引数と定数で明示する。
+ *
+ * 出典に書かれていない点は、同じ撮影を 2 つの再構成関数で再構成した公開データ（スライス厚 1.25 mm）で決めた:
+ * - ガウシアンは 3 方向（σ はボクセル単位）。各 σ は原画像に掛ける。
+ * - ぼかしは肺の中のボクセルだけで行う（L = G*(I·M) / G*M）。像の全体でぼかすと、肺の縁の段差が粗い帯に入り、
+ *   その帯を縮めたときに肺の平均 CT 値が数十 HU 以上動く。
+ * - 基準値 r_i は出典の値を使わない（スライス厚などの条件が違うと合わない）。同じ装置・同じスライス厚の
+ *   軟らかい再構成関数の系列で測った帯の強さを、利用者が基準値として選ぶ。
+ * - 反復の上限は MAX_ITERATIONS。超えたら値を返さない。
  * ガウシアンは 3σ で打ち切った畳み込み。十分ぼけた段は、断面内を間引いた格子で計算して補間で戻す（計算を軽くするため）。
- * 原画像は書き換えない。
+ * 原画像は書き換えない。肺の外のボクセルは変えない。
  */
 import { isLung } from "./labels";
 
+/** 方法の名前（記録に残す。計算の中身を変えたら名前を変える）。 */
+export const NORM_METHOD = "band-energy-lung3d-v1";
 /** ガウシアンの σ [ボクセル]。 */
 export const SIGMAS: readonly number[] = [0, 1, 2, 4, 8, 16];
-/** 基準値 r_1..r_5 [HU]（論文の付録。軟らかい関数・薄いスライスの条件の値）。 */
-export const REFERENCE_ENERGIES: readonly number[] = [70.34, 67.54, 60.9, 51.45, 36.14];
+export const BAND_COUNT = SIGMAS.length - 1;
 export const LAMBDA_TOLERANCE = 0.05;
-/** 反復の上限（論文に記載なし）。 */
+/** 反復の上限（出典に記載なし。公開データでは 1〜6 回で収束した）。 */
 export const MAX_ITERATIONS = 20;
+/** 帯の強さがこれ未満なら「模様が無い」とみなす [HU]。CT 値の刻み（1 HU）よりずっと小さく、計算の丸めの誤差よりは大きい値。 */
+export const MIN_ENERGY = 0.01;
 
 export interface NormOptions {
-  /** ガウシアンを断面内だけに掛けるか（2d）、3 方向に掛けるか（3d）。 */
-  dim: "2d" | "3d";
-  /** direct: 各 σ を原画像に掛ける。cascade: 前の段の出力に順に掛ける。 */
-  chain: "direct" | "cascade";
-  /** image: 像の全体でぼかす（肺の外の値も混ざる）。lung: 肺の中のボクセルだけでぼかす。省略は image。 */
-  support?: "image" | "lung";
-  reference?: readonly number[];
   maxIterations?: number;
   onProgress?: (fraction: number) => void;
 }
 
+export type NormFailure = "no-lung" | "flat-band" | "not-converged" | "bad-reference";
+
 export type NormResult =
   | {
       ok: true;
-      /** 正規化後の像（入力と同じ大きさ。処理範囲の外は入力のまま）。 */
+      /** 正規化後の像（入力と同じ大きさ。肺の外は入力のまま）。 */
       data: Float32Array;
       iterations: number;
-      /** 最初の反復で測った帯の強さ（入力の像の値）。 */
+      /** 入力の像の帯の強さ。 */
       energiesBefore: number[];
-      /** 最後の反復で測った帯の強さ。 */
+      /** 最後に測った帯の強さ（基準値の ±5% 以内）。 */
       energiesAfter: number[];
     }
-  | { ok: false; reason: "no-lung" | "flat-band" | "not-converged"; iterations: number; energies: number[] };
+  | { ok: false; reason: NormFailure; iterations: number; energies: number[] };
 
 type Dims = [number, number, number];
 
@@ -136,37 +141,27 @@ function upsample(src: Float32Array, dims: Dims, full: Dims): Float32Array {
 /** ここまでぼけた像（σ がこの値以上）は、断面内を 1/2 に間引いても細かい成分を失わない。 */
 const DECIMATE_FROM_SIGMA = 4;
 
-/** 各段のぼかしの実効の σ（原画像から見た値）。cascade は前の段の出力に σ_i を重ねるので、2 乗和の平方根になる。 */
-export function effectiveSigmas(chain: "direct" | "cascade"): number[] {
-  if (chain === "direct") return [...SIGMAS];
-  let sum = 0;
-  return SIGMAS.map((x) => Math.sqrt((sum += x * x)));
-}
-
 /** ぼかした像を 1 段ずつ作る。ガウシアンは重ねると σ の 2 乗が足されるので、前の段の像に「足りない分」だけを掛ける。 */
 class LevelChain {
   private cur: { data: Float32Array; dims: Dims };
   private factor = 1;
   private i = 0;
-  private readonly sig: number[];
-  constructor(data: Float32Array, private readonly dims: Dims, private readonly o: Pick<NormOptions, "dim" | "chain">) {
+  constructor(data: Float32Array, private readonly dims: Dims) {
     this.cur = { data: new Float32Array(data), dims };
-    this.sig = effectiveSigmas(o.chain);
   }
-  /** 次の段の像（元の格子の大きさ）。 */
+  /** 次の段の像（元の格子の大きさ。次の呼び出しの元になるので書き換えないこと）。 */
   next(): Float32Array {
     const i = ++this.i;
-    // 前の段（実効 σ = sig[i-1]）が十分ぼけていれば、もう一段間引く
-    if (this.sig[i - 1]! / this.factor >= DECIMATE_FROM_SIGMA) {
+    // 前の段が十分ぼけていれば、もう一段間引く
+    if (SIGMAS[i - 1]! / this.factor >= DECIMATE_FROM_SIGMA) {
       this.cur = decimate(this.cur.data, this.cur.dims);
       this.factor *= 2;
     }
-    const step = Math.sqrt(this.sig[i]! ** 2 - this.sig[i - 1]! ** 2);
+    const step = Math.sqrt(SIGMAS[i]! ** 2 - SIGMAS[i - 1]! ** 2);
     const c = this.cur;
     blurAxis(c.data, c.data, c.dims, 0, step / this.factor);
     blurAxis(c.data, c.data, c.dims, 1, step / this.factor);
-    if (this.o.dim === "3d") blurAxis(c.data, c.data, c.dims, 2, step);
-    // 元の格子に戻す
+    blurAxis(c.data, c.data, c.dims, 2, step);
     let full = c.data;
     let d = c.dims;
     for (let f = this.factor; f > 1; f /= 2) {
@@ -179,23 +174,10 @@ class LevelChain {
 }
 
 /**
- * ぼかした像 L_1..L_5 を順に作って fn に渡す（fn(i, L_i)。L_i は元の格子の大きさで、次の呼び出しまで有効）。
- * support が "lung" のときは、mask が 0 でないボクセルだけを使ってぼかす
- * （L = G*(I·M) / G*M。肺の外の値を混ぜない。mask が 0 の所の値は意味を持たない）。
+ * ぼかした像 L_1..L_5 を順に作って fn に渡す（fn(i, L_i)。L_i は次の呼び出しまで有効）。
+ * mask が 0 でないボクセルだけを使ってぼかす（L = G*(I·M) / G*M）。mask が 0 の所は入力の値のまま。
  */
-export function forEachLevel(
-  data: Float32Array,
-  dims: Dims,
-  o: Pick<NormOptions, "dim" | "chain" | "support">,
-  fn: (i: number, level: Float32Array) => void,
-  mask?: Uint8Array,
-): void {
-  if (o.support !== "lung") {
-    const chain = new LevelChain(data, dims, o);
-    for (let i = 1; i < SIGMAS.length; i++) fn(i, chain.next());
-    return;
-  }
-  if (!mask) throw new Error("mask-required");
+export function forEachLevel(data: Float32Array, mask: Uint8Array, dims: Dims, fn: (i: number, level: Float32Array) => void): void {
   const n = data.length;
   const masked = new Float32Array(n);
   const weight = new Float32Array(n);
@@ -204,11 +186,10 @@ export function forEachLevel(
       masked[p] = data[p]!;
       weight[p] = 1;
     }
-  const num = new LevelChain(masked, dims, o);
-  const den = new LevelChain(weight, dims, o);
-  // next() が返す配列は次の段の元になるので、書き換えずに別の配列に入れる
+  const num = new LevelChain(masked, dims);
+  const den = new LevelChain(weight, dims);
   const level = new Float32Array(n);
-  for (let i = 1; i < SIGMAS.length; i++) {
+  for (let i = 1; i <= BAND_COUNT; i++) {
     const a = num.next();
     const b = den.next();
     for (let p = 0; p < n; p++) level[p] = mask[p] && b[p]! > 1e-6 ? a[p]! / b[p]! : data[p]!;
@@ -230,62 +211,40 @@ function bandStd(prev: Float32Array, cur: Float32Array, mask: Uint8Array): numbe
   return c ? Math.sqrt(Math.max(0, s2 / c - (s / c) ** 2)) : 0;
 }
 
-/**
- * 1 回分: 帯に分けて強さを測り、λ = r_i / e_i を掛けて足し直す。out に結果、戻り値は帯の強さ（どれかが 0 なら null）。
- */
-function pass(
-  input: Float32Array,
-  out: Float32Array,
-  mask: Uint8Array,
-  dims: Dims,
-  o: NormOptions,
-  reference: readonly number[],
-  prev: Float32Array,
-  tick: () => void,
-): number[] | null {
+/** 1 回分: 帯に分けて強さを測り、λ = r_i / e_i を掛けて足し直す。out に結果、戻り値は帯の強さ（どれかが 0 なら null）。 */
+function pass(input: Float32Array, out: Float32Array, mask: Uint8Array, dims: Dims, reference: readonly number[], prev: Float32Array, tick: () => void): number[] | null {
   const n = input.length;
   prev.set(input);
   out.fill(0);
   const energies: number[] = [];
   let flat = false;
-  forEachLevel(
-    input,
-    dims,
-    o,
-    (i, cur) => {
-      if (flat) return;
-      const e = bandStd(prev, cur, mask);
-      energies.push(e);
-      if (!(e > 0)) {
-        flat = true;
-        return;
-      }
-      const lambda = reference[i - 1]! / e;
-      for (let p = 0; p < n; p++) out[p] = out[p]! + lambda * (prev[p]! - cur[p]!);
-      prev.set(cur);
-      tick();
-    },
-    mask,
-  );
+  forEachLevel(input, mask, dims, (i, cur) => {
+    if (flat) return;
+    const e = bandStd(prev, cur, mask);
+    energies.push(e);
+    if (!(e >= MIN_ENERGY)) {
+      flat = true;
+      return;
+    }
+    const lambda = reference[i - 1]! / e;
+    for (let p = 0; p < n; p++) out[p] = out[p]! + lambda * (prev[p]! - cur[p]!);
+    prev.set(cur);
+    tick();
+  });
   if (flat) return null;
-  for (let p = 0; p < n; p++) out[p] = out[p]! + prev[p]!;
+  for (let p = 0; p < n; p++) out[p] = mask[p] ? out[p]! + prev[p]! : input[p]!;
   return energies;
 }
 
 /** 帯の強さ e_1..e_5 を測る（mask が 0 でないボクセルの標準偏差）。像は書き換えない。 */
-export function measureBands(data: Float32Array, mask: Uint8Array, dims: Dims, o: Pick<NormOptions, "dim" | "chain" | "support">): number[] {
+export function measureBands(data: Float32Array, mask: Uint8Array, dims: Dims, onProgress?: (fraction: number) => void): number[] {
   const prev = new Float32Array(data);
   const energies: number[] = [];
-  forEachLevel(
-    data,
-    dims,
-    o,
-    (_i, cur) => {
-      energies.push(bandStd(prev, cur, mask));
-      prev.set(cur);
-    },
-    mask,
-  );
+  forEachLevel(data, mask, dims, (i, cur) => {
+    energies.push(bandStd(prev, cur, mask));
+    prev.set(cur);
+    onProgress?.(i / BAND_COUNT);
+  });
   return energies;
 }
 
@@ -314,20 +273,14 @@ export function lungBox(labels: Uint8Array, dims: Dims, margin: number, marginZ:
   return { lo, hi };
 }
 
-export function normalizeKernel(data: Float32Array, labels: Uint8Array, dims: Dims, o: NormOptions): NormResult {
-  const [nx, ny, nz] = dims;
-  if (data.length !== nx * ny * nz || labels.length !== data.length) throw new Error("size-mismatch");
-  const reference = o.reference ?? REFERENCE_ENERGIES;
-  const maxIterations = o.maxIterations ?? MAX_ITERATIONS;
-  // 肺の外の値を使うのは support が image のときだけ
-  const margin = o.support === "lung" ? 0 : Math.ceil(3 * SIGMAS[SIGMAS.length - 1]!);
-  const box = lungBox(labels, dims, margin, o.dim === "3d" ? margin : 0);
-  if (!box) return { ok: false, reason: "no-lung", iterations: 0, energies: [] };
-
-  // 箱の中だけを取り出す
+/** 肺を囲む箱の中だけを取り出す（肺の外の値は使わないので余白は要らない）。 */
+function crop(data: Float32Array, labels: Uint8Array, dims: Dims): { sub: Dims; input: Float32Array; mask: Uint8Array; at: (i: number, j: number, k: number) => number } | null {
+  const [nx, ny] = dims;
+  const box = lungBox(labels, dims, 0, 0);
+  if (!box) return null;
   const sub: Dims = [box.hi[0] - box.lo[0] + 1, box.hi[1] - box.lo[1] + 1, box.hi[2] - box.lo[2] + 1];
   const m = sub[0] * sub[1] * sub[2];
-  let input = new Float32Array(m);
+  const input = new Float32Array(m);
   const mask = new Uint8Array(m);
   const at = (i: number, j: number, k: number) => (k + box.lo[2]) * nx * ny + (j + box.lo[1]) * nx + i + box.lo[0];
   for (let k = 0, q = 0; k < sub[2]; k++)
@@ -337,24 +290,50 @@ export function normalizeKernel(data: Float32Array, labels: Uint8Array, dims: Di
         input[q] = data[p]!;
         mask[q] = isLung(labels[p]!) ? 1 : 0;
       }
+  return { sub, input, mask, at };
+}
 
-  let out = new Float32Array(m);
+const sizeCheck = (data: Float32Array, labels: Uint8Array, dims: Dims) => {
+  if (data.length !== dims[0] * dims[1] * dims[2] || labels.length !== data.length) throw new Error("size-mismatch");
+};
+
+/** この系列の帯の強さ（基準値として保存する値）。肺が無い・どれかの帯が 0 なら null。 */
+export function bandEnergies(data: Float32Array, labels: Uint8Array, dims: Dims, onProgress?: (fraction: number) => void): number[] | null {
+  sizeCheck(data, labels, dims);
+  const c = crop(data, labels, dims);
+  if (!c) return null;
+  const e = measureBands(c.input, c.mask, c.sub, onProgress);
+  return e.every((x) => x >= MIN_ENERGY) ? e : null;
+}
+
+export const validReference = (r: readonly number[]): boolean => r.length === BAND_COUNT && r.every((x) => Number.isFinite(x) && x > 0);
+
+export function normalizeKernel(data: Float32Array, labels: Uint8Array, dims: Dims, reference: readonly number[], o: NormOptions = {}): NormResult {
+  sizeCheck(data, labels, dims);
+  if (!validReference(reference)) return { ok: false, reason: "bad-reference", iterations: 0, energies: [] };
+  const maxIterations = o.maxIterations ?? MAX_ITERATIONS;
+  const c = crop(data, labels, dims);
+  if (!c) return { ok: false, reason: "no-lung", iterations: 0, energies: [] };
+  const { sub, mask, at } = c;
+  let input: Float32Array = c.input;
+  const m = input.length;
+  let out: Float32Array = new Float32Array(m);
   const prev = new Float32Array(m);
   let done = 0;
-  const tick = () => o.onProgress?.(Math.min(0.99, ++done / (maxIterations * (SIGMAS.length - 1))));
+  // 進み具合は、収束までの回数が分からないので「上限までの割合」ではなく、回数で頭打ちになる形にする
+  const tick = () => o.onProgress?.(1 - Math.exp(-++done / (4 * BAND_COUNT)));
   let before: number[] = [];
   let energies: number[] = [];
-  for (let it = 1; it <= maxIterations; it++) {
-    const e = pass(input, out, mask, sub, o, reference, prev, tick);
-    if (!e) return { ok: false, reason: "flat-band", iterations: it, energies };
+  for (let it = 1; it <= maxIterations + 1; it++) {
+    const e = pass(input, out, mask, sub, reference, prev, tick);
+    if (!e) return { ok: false, reason: "flat-band", iterations: it - 1, energies };
     energies = e;
     if (it === 1) before = e;
-    const converged = e.every((x, i) => Math.abs(reference[i]! / x - 1) <= LAMBDA_TOLERANCE);
-    if (converged) {
+    if (e.every((x, i) => Math.abs(reference[i]! / x - 1) <= LAMBDA_TOLERANCE)) {
       // この回の λ は全部 1 ± 0.05。入力（前の回の出力）を結果にする
       const result = new Float32Array(data);
       for (let k = 0, q = 0; k < sub[2]; k++)
-        for (let j = 0; j < sub[1]; j++) for (let i = 0; i < sub[0]; i++, q++) result[at(i, j, k)] = input[q]!;
+        for (let j = 0; j < sub[1]; j++) for (let i = 0; i < sub[0]; i++, q++) if (mask[q]) result[at(i, j, k)] = input[q]!;
       o.onProgress?.(1);
       return { ok: true, data: result, iterations: it - 1, energiesBefore: before, energiesAfter: e };
     }
