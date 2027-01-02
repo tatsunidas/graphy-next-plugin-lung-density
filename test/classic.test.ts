@@ -52,6 +52,21 @@ describe("extractLungs", () => {
     expect(new Set(sizes).size).toBe(1);
   });
 
+  it("肺尖より上で気管の隣の空気と分かれても、そこを分岐部とせずに肺を取り出す", () => {
+    const base = run();
+    const { r, n, truth } = run({ apexGas: true });
+    expect(r.flags).toContain("carina-retried");
+    expect(Math.abs(n[L.RIGHT]! - truth.right) / truth.right).toBeLessThan(0.01);
+    expect(Math.abs(n[L.LEFT]! - truth.left) / truth.left).toBeLessThan(0.01);
+    expect(n[L.RIGHT]! + n[L.LEFT]!).toBe(base.n[L.RIGHT]! + base.n[L.LEFT]!);
+    expect(n[L.AIRWAY]!).toBe(base.n[L.AIRWAY]!);
+  });
+
+  it("肺が無ければ、肺尖より上の空気があっても失敗のまま", () => {
+    const p = phantom({ noLung: true, apexGas: true });
+    expect(extractLungs(p.data, p.grid)).toEqual({ ok: false, reason: "no-lung" });
+  });
+
   it("肺が無ければ 0% ではなく失敗にする", () => {
     const p = phantom({ noLung: true });
     expect(extractLungs(p.data, p.grid)).toEqual({ ok: false, reason: "no-lung" });

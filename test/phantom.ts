@@ -16,6 +16,8 @@ export interface PhantomOptions {
   gas?: boolean;
   /** 肺を作らない。 */
   noLung?: boolean;
+  /** 肺尖より上で、気管の後ろを並んで走る空気の管（食道の空気）を入れる。上端で気管とつながる。 */
+  apexGas?: boolean;
   /** 列の向きを患者の右向きにする（IOP の行方向を反転）。 */
   flipX?: boolean;
 }
@@ -50,6 +52,10 @@ export function phantom(o: PhantomOptions = {}): { data: Float32Array; grid: Gri
         if (z < 40 && z >= 20) {
           const off = (22 * (40 - z)) / 20;
           if (Math.min((x - off) ** 2, (x + off) ** 2) + y * y <= 49) v = TRACHEA_AIR;
+        }
+        if (o.apexGas) {
+          if (z >= 112 && z <= 140 && x * x + (y - 16) ** 2 <= 25) v = -950;
+          if (z >= 136 && z <= 140 && Math.abs(x) <= 3 && y >= 0 && y <= 16) v = -950;
         }
         if (o.bridge && y >= -14 && y <= -10 && Math.abs(x) <= 60 && z >= -40 && z <= -10) v = LUNG;
         if (o.gas) {
