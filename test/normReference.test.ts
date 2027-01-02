@@ -147,6 +147,7 @@ describe("出力（容量補正。基準の記録が無ければ今までと同�
   const followup = {
     method: "volume-adjust-baseline-v1",
     baseline: { studyDate: "20250601", volumeMl: 4000.3, perc15: -920 },
+    daysFromBaseline: 548,
     regions: [{ id: "all", densityGl: 73.75, perc15Hu: -926.25 }, { id: "right", densityGl: 80, perc15Hu: -920 }],
     comparable: true,
   };
@@ -160,7 +161,9 @@ describe("出力（容量補正。基準の記録が無ければ今までと同�
     expect(lines[1]!.split(",")[head.indexOf("perc15_HU")]).toBe("-941"); // 原値はそのまま
     const note = lines.find((l) => l.startsWith("# volume_adjustment:"))!;
     expect(note).toContain("volume-adjust-baseline-v1");
-    expect(note).toContain("study date 20250601, lung volume 4000 mL, Perc15 -920 HU");
+    expect(note).toContain("baseline: 548 days before this study, lung volume 4000 mL, Perc15 -920 HU");
+    expect(lines.join("\n")).not.toContain("20250601"); // CSV に検査日は書かない
+    expect(srFindings(withFollowup).find((x) => x.label === "Volume adjustment")!.text).toContain("study date 20250601");
     expect(note).toContain("same acquisition and analysis settings");
     expect(toCsv({ ...report, followup: { ...followup, comparable: false } })).toContain("not comparable as change over time");
     const strip = (csv: string) => csv.split("\r\n").filter((l) => !l.startsWith("# volume_adjustment")).map((l) => (l.startsWith("#") || !l ? l : l.split(",").slice(0, 9).join(","))).join("\r\n");

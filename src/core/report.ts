@@ -31,6 +31,8 @@ export interface NormReport {
 export interface FollowupReport {
   method: string;
   baseline: { studyDate: string | null; volumeMl: number; perc15: number };
+  /** 基準の検査日から今回の検査日までの日数（どちらかの日付が無ければ null）。CSV には検査日を書かず、これを書く。 */
+  daysFromBaseline: number | null;
   /** 全肺・右肺・左肺（計算できた領域だけ）。 */
   regions: { id: string; densityGl: number; perc15Hu: number }[];
   /** 基準と条件が同じか。違えば、値は換算しただけで、差を経時変化として読めない。 */
@@ -94,9 +96,10 @@ export function normText(n: NormReport): string {
 }
 
 /** 容量補正の方法の説明（英語。CSV と SR に書く）。 */
-export function followupText(u: FollowupReport): string {
+export function followupText(u: FollowupReport, withDate = true): string {
+  const when = withDate ? `study date ${u.baseline.studyDate ?? "unknown"}` : u.daysFromBaseline === null ? "interval unknown" : `${u.daysFromBaseline} days before this study`;
   return `${u.method}; density (Perc15 + 1000 g/L) x (lung volume / baseline lung volume), assuming constant lung mass; ` +
-    `baseline: study date ${u.baseline.studyDate ?? "unknown"}, lung volume ${u.baseline.volumeMl.toFixed(0)} mL, Perc15 ${u.baseline.perc15} HU; ` +
+    `baseline: ${when}, lung volume ${u.baseline.volumeMl.toFixed(0)} mL, Perc15 ${u.baseline.perc15} HU; ` +
     `${u.comparable ? "same acquisition and analysis settings as the baseline" : "settings differ from the baseline: not comparable as change over time"}; original values are reported alongside`;
 }
 
@@ -125,7 +128,8 @@ export function toCsv(r: Report): string {
     `# warnings: ${r.warnings.join(" ") || "none"}`,
     `# trachea_air_HU: ${r.tracheaAir ? `${f(r.tracheaAir.meanHu, 1)} (SD ${f(r.tracheaAir.sdHu, 1)}, n=${r.tracheaAir.voxels})` : "not measured"}`,
     ...(n ? [`# kernel_normalization: ${normText(n)}`] : []),
-    ...(u ? [`# volume_adjustment: ${followupText(u)}`] : []),
+    // CSV には検査日を書かない（患者の情報を入れない決まり）。基準は今回の検査からの日数で示す
+    ...(u ? [`# volume_adjustment: ${followupText(u, false)}`] : []),
     `# plugin: vis-lung-density ${p.pluginVersion}`,
   );
   return "﻿" + lines.join("\r\n") + "\r\n";

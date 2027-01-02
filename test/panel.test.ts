@@ -817,7 +817,8 @@ describe("経時比較（容量補正と測定誤差の目安）", () => {
     expect(csv.split("\r\n")[0]).toMatch(/,perc15_HU_volume_adjusted$/);
     expect(csv.split("\r\n").find((l) => l.startsWith("both lungs"))!.split(",").at(-1)).toBe(expected.toFixed(1));
     expect(csv).toContain("# volume_adjustment: volume-adjust-baseline-v1");
-    expect(csv).toContain("baseline: study date 20250601");
+    expect(csv).toContain("baseline: 548 days before this study");
+    expect(csv).not.toMatch(/20250601|20261201/);
     click("ld-out-sr");
     await done();
     expect(JSON.stringify(f.calls.sr!.at(-1))).toContain(`both lungs: volume-adjusted Perc15 ${expected.toFixed(1)} HU`);

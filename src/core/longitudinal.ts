@@ -82,7 +82,10 @@ export function followupReport(current: SavedRecord, baseline: SavedRecord): Fol
     return v ? [{ id, ...v }] : [];
   });
   if (!b || !regions.some((r) => r.id === "all")) return null;
-  return { method: VOLUME_ADJUST_METHOD, baseline: { studyDate: baseline.studyDate, volumeMl: b.volumeMl, perc15: b.perc15 }, regions, comparable: comparable(baseline, current) };
+  return {
+    method: VOLUME_ADJUST_METHOD, baseline: { studyDate: baseline.studyDate, volumeMl: b.volumeMl, perc15: b.perc15 },
+    daysFromBaseline: daysBetween(baseline.studyDate, current.studyDate), regions, comparable: comparable(baseline, current),
+  };
 }
 
 /** 検査日（YYYYMMDD）の差 [日]。どちらかが読めなければ null。 */
