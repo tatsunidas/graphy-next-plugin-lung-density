@@ -4,7 +4,8 @@ import type { PluginVolume, SaveFileResult, SegmentationResult, SrResult, Viewer
 import { buildProbeScript, buildRunScript, installCommand, missingPackages, parseNpyU8, TOTALSEG_VERSION, toVolumeOrder } from "../compute/lobes";
 import { type Conditions, EMPTY_CONDITIONS, parseConditions, warnings } from "../core/conditions";
 import { isAxial, sliceSpacingMm } from "../core/grid";
-import { DEFAULT_THRESHOLD, type Threshold } from "../core/indices";
+import { DEFAULT_THRESHOLD, type Operator, type Threshold } from "../core/indices";
+import { defaultPartner, partnerCandidates, partnerProblems, respiratoryReport } from "../core/respiratory";
 import { isLung, L, LABEL_COLORS, LABEL_NAMES } from "../core/labels";
 import { type PatientInfo, parsePatient } from "../core/patient";
 import { drawGuides, lungRichestPosition, type Plane, planeMap, type PlaneImage, type Position, renderPlane } from "../core/planes";
@@ -12,7 +13,7 @@ import { FUSION_STOPS, GAS_STOPS, type ViewMode } from "../core/render";
 import { reportHtml, type ReportDocument } from "../core/reportHtml";
 import { NORM_METHOD } from "../core/kernelNorm";
 import { makeReference, MAX_REFERENCES, NAME_MAX, type NormReference, parseReferences, referenceMismatches, SETTINGS_KEY } from "../core/normReference";
-import { type Method, type NormReport, parseRecords, type Report, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
+import { type Method, type NormReport, parseRecords, type Phase, type Report, type RespiratoryReport, type SavedRecord, srFindings, srGroups, toCsv, toRecord, upsertRecord } from "../core/report";
 import { type TracheaAir } from "../core/tracheaAir";
 import { checkBoundaries, lungExtent, type ZoneBoundaries } from "../core/zones";
 import { buildVr3d, type Vr3d } from "../core/volume3d";
@@ -93,6 +94,13 @@ export class SeriesState {
   pixelMm: number | null = null;
   /** 経時比較の基準にする記録（シリーズ UID）。null なら既定（今回と条件が同じ記録のうち検査日が最も古いもの）。 */
   baselineUid: string | null = null;
+  /** 呼吸の相（利用者が選ぶ。null = 指定なし）と、呼気のしきい値の「未満・以下」。 */
+  phase: Phase | null = null;
+  expOperator: Operator = "<";
+  /** 相を、利用者が選んだか保存した記録から戻したか（戻すのは 1 回だけ）。 */
+  phaseSettled = false;
+  /** 吸気・呼気の組の相手にする記録（シリーズ UID）。null なら既定（検査日が同じで組にできる記録がちょうど 1 つのとき）。 */
+  partnerUid: string | null = null;
   tracheaAir: TracheaAir | null = null;
   conditions: Conditions = { ...EMPTY_CONDITIONS };
   conditionsRead = false;
@@ -492,7 +500,39 @@ export class Session {
     const base = this.baseReport();
     const { current, baseline } = await this.history();
     const followup = current && baseline ? followupReport(current, baseline) : null;
-    return { ...base, ...(followup ? { followup } : {}) };
+    const { report: respiratory } = await this.pair();
+    return { ...base, ...(followup ? { followup } : {}), ...(respiratory ? { respiratory } : {}) };
+  }
+
+  /** このシリーズの保存した記録に相があれば、それを今の相にする（利用者がまだ選んでいないときだけ）。 */
+  async restorePhase(): Promise<void> {
+    if (this.s.phaseSettled) return;
+    const own = (await this.previousRecords()).find((r) => r.seriesUid === this.target.seriesUid);
+    if (this.s.phaseSettled) return;
+    this.s.phaseSettled = true;
+    if (own?.phase) {
+      this.s.phase = own.phase;
+      this.s.expOperator = own.expOperator ?? "<";
+    }
+  }
+
+  setPhase(phase: Phase | null): void {
+    this.s.phase = phase;
+    this.s.phaseSettled = true;
+    this.s.partnerUid = null;
+  }
+
+  /**
+   * 吸気・呼気の組。current = 今回の値（未保存を含む）、candidates = 反対の相の記録と、組にできない理由、
+   * partner = 相手（選んだもの。無ければ既定）、report = 組の指標（組にできるときだけ）。
+   */
+  async pair(): Promise<{ current: SavedRecord | null; candidates: { record: SavedRecord; problems: string[] }[]; partner: SavedRecord | null; report: RespiratoryReport | null }> {
+    const current = this.s.density && this.s.volume ? toRecord(this.baseReport(), this.target.studyDate, this.target.seriesUid, new Date().toISOString()) : null;
+    if (!current || !current.phase) return { current, candidates: [], partner: null, report: null };
+    const records = (await this.previousRecords()).sort((a, b) => String(a.studyDate ?? "").localeCompare(String(b.studyDate ?? "")));
+    const list = partnerCandidates(records, current);
+    const partner = list.find((r) => r.seriesUid === this.s.partnerUid) ?? defaultPartner(records, current);
+    return { current, candidates: list.map((record) => ({ record, problems: partnerProblems(current, record) })), partner, report: partner ? respiratoryReport(current, partner) : null };
   }
 
   /** 保存した記録（検査日の順）、今回の値、基準の記録（選んだもの。無ければ既定）。 */
@@ -508,6 +548,8 @@ export class Session {
     if (!this.s.density || !this.s.volume) throw new Refusal("not-measured");
     return {
       density: this.s.density,
+      ...(this.s.phase ? { phase: this.s.phase } : {}),
+      expOperator: this.s.expOperator,
       ...(this.s.norm ? { normalized: this.s.norm.report } : {}),
       provenance: {
         pluginVersion: PLUGIN_VERSION,

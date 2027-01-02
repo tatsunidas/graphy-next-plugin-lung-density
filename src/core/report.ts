@@ -125,6 +125,14 @@ export function followupText(u: FollowupReport, withDate = true): string {
     `${u.comparable ? "same acquisition and analysis settings as the baseline" : "settings differ from the baseline: not comparable as change over time"}; original values are reported alongside`;
 }
 
+/** 吸気・呼気の組の方法の説明（英語。CSV と SR に書く）。 */
+export function pairText(p: RespiratoryReport): string {
+  return `${p.method}; expiratory low attenuation = percent of lung voxels ${p.threshold.operator} ${p.threshold.hu} HU on the expiratory scan; ` +
+    `ratio = mean lung HU (expiration) / mean lung HU (inspiration); this series: ${p.currentPhase} (assigned by the reader, not from image attributes); no registration; ` +
+    `${p.sameStudyDate ? "same study date" : "study dates differ or are unknown"}` +
+    `${p.expVolumeNotSmaller ? "; expiratory lung volume is not smaller than inspiratory: check the phase assignment" : ""}; no judgment of normal or abnormal is made`;
+}
+
 export function toCsv(r: Report): string {
   const n = r.normalized;
   const u = r.followup;
@@ -135,6 +143,11 @@ export function toCsv(r: Report): string {
     const nx = byId.get(x.id);
     lines.push([q(REGION_NAMES[x.id]?.en ?? x.id), x.voxels, f(x.volumeMl, 1), f(x.laaVolumeMl, 1), f(x.laaPercent), x.perc15, x.perc1, f(x.meanHu, 1), f(x.gasFraction, 4),
       ...(n ? [f(nx?.laaPercent), nx ? String(nx.perc15) : ""] : []), ...(u ? [f(adjusted.get(x.id)?.perc15Hu, 1)] : [])].join(","));
+  }
+  const pair = r.respiratory;
+  if (pair) {
+    lines.push("", ["pair_region", "insp_volume_mL", "insp_mean_HU", "exp_volume_mL", "exp_mean_HU", `exp_percent_${pair.threshold.operator === "<" ? "below" : "at_or_below"}_minus${-pair.threshold.hu}HU`, "exp_insp_mean_HU_ratio"].join(","));
+    for (const x of pair.regions) lines.push([q(REGION_NAMES[x.id]?.en ?? x.id), f(x.inspVolumeMl, 1), f(x.inspMeanHu, 1), f(x.expVolumeMl, 1), f(x.expMeanHu, 1), f(x.expLowPercent), f(x.meanRatio, 3)].join(","));
   }
   const p = r.provenance;
   lines.push(
@@ -152,6 +165,8 @@ export function toCsv(r: Report): string {
     ...(n ? [`# kernel_normalization: ${normText(n)}`] : []),
     // CSV には検査日を書かない（患者の情報を入れない決まり）。基準は今回の検査からの日数で示す
     ...(u ? [`# volume_adjustment: ${followupText(u, false)}`] : []),
+    ...(r.phase ? [`# respiratory_phase: ${r.phase} (assigned by the reader)`] : []),
+    ...(pair ? [`# respiratory_pair: ${pairText(pair)}`] : []),
     `# plugin: vis-lung-density ${p.pluginVersion}`,
   );
   return "﻿" + lines.join("\r\n") + "\r\n";
@@ -196,6 +211,14 @@ export function srFindings(r: Report, reader = ""): { label: string; text: strin
       ? [{
           label: "Volume adjustment",
           text: `${followupText(r.followup)}. ` + r.followup.regions.map((x) => `${REGION_NAMES[x.id]!.en}: volume-adjusted Perc15 ${x.perc15Hu.toFixed(1)} HU`).join("; "),
+        }]
+      : []),
+    ...(r.respiratory
+      ? [{
+          label: "Inspiration-expiration pair",
+          text: `${pairText(r.respiratory)}. ` + r.respiratory.regions.map((x) =>
+            `${REGION_NAMES[x.id]!.en}: expiratory low attenuation ${x.expLowPercent.toFixed(2)} %, expiratory/inspiratory mean lung density ratio ${x.meanRatio.toFixed(3)} ` +
+            `(inspiration ${x.inspVolumeMl.toFixed(0)} mL, ${x.inspMeanHu.toFixed(1)} HU; expiration ${x.expVolumeMl.toFixed(0)} mL, ${x.expMeanHu.toFixed(1)} HU)`).join("; "),
         }]
       : []),
     { label: "Note", text: `vis-lung-density ${p.pluginVersion}. Research use only; not for diagnosis.` },

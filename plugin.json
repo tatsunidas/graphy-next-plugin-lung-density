@@ -85,6 +85,16 @@
       }
     },
     {
+      "name": "get_respiratory_pair",
+      "description": "Return the inspiration-expiration pair indices of the open series and its paired saved record (read only): expiratory percent of lung below -856 HU and the expiratory/inspiratory mean lung density ratio per region, with lung volumes and mean HU. The reader assigns the phases. No dates, names or IDs.",
+      "effect": "read",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
       "name": "get_histogram",
       "description": "Return the lung CT value histogram in 50 HU bins for the computed results (read only).",
       "effect": "read",
