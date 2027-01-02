@@ -38,6 +38,7 @@ export type ClassicFlag =
   | "no-trachea"
   | "no-carina"
   | "airway-leak"
+  | "carina-retried"
   | "single-lung"
   | "lungs-were-connected"
   | "split-at-midline";
@@ -236,33 +237,55 @@ export function extractLungs(data: Float32Array, grid: Grid, opts: ClassicOption
 
   // 気管と主気管支
   progress(0.3, "airway");
-  const airway = trackAirway(data, inside, grid, bodyX, flags);
+  const voxelMl = voxelVolumeMm3(grid) / 1000;
+  /** 気管を除いた体の中の空気を 3D の成分に分け、分岐部の高さをまたぐ大きな成分を選ぶ。 */
+  const candidates = (airway: Airway) => {
+    for (let p = 0; p < data.length; p++) if (airway.labels[p]) inside[p] = 0;
+    const comps = components3d(inside, grid.dims);
+    const size = (c: number) => comps.starts[c + 1]! - comps.starts[c]!;
+    const zRange = (c: number): [number, number] => {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let q = comps.starts[c]!; q < comps.starts[c + 1]!; q++) {
+        const p = comps.voxels[q]!;
+        const z = world(grid, 2, p % nx, Math.floor((p % nxy) / nx), Math.floor(p / nxy));
+        if (z < lo) lo = z;
+        if (z > hi) hi = z;
+      }
+      return [lo, hi];
+    };
+    const big: number[] = [];
+    for (let c = 0; c < comps.starts.length - 1; c++) if (size(c) * voxelMl >= CLASSIC.minLargestMl * (opts.minRatio ?? CLASSIC.minRatio)) big.push(c);
+    const spanning = big.filter((c) => {
+      if (airway.carinaZ === null) return true;
+      const [lo, hi] = zRange(c);
+      return lo <= airway.carinaZ && airway.carinaZ <= hi;
+    });
+    let largest = 0;
+    for (const c of spanning) largest = Math.max(largest, size(c));
+    return { comps, size, zRange, big, spanning, largest };
+  };
+
+  let airway = trackAirway(data, inside, grid, bodyX, flags, null);
 
   // 肺の候補
   progress(0.5, "components");
-  for (let p = 0; p < data.length; p++) if (airway.labels[p]) inside[p] = 0;
-  const comps = components3d(inside, grid.dims);
-  const voxelMl = voxelVolumeMm3(grid) / 1000;
-  const size = (c: number) => comps.starts[c + 1]! - comps.starts[c]!;
-  const count = comps.starts.length - 1;
-  const spansCarina = (c: number) => {
-    if (airway.carinaZ === null) return true;
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (let q = comps.starts[c]!; q < comps.starts[c + 1]!; q++) {
-      const p = comps.voxels[q]!;
-      const k = Math.floor(p / nxy);
-      const z = world(grid, 2, p % nx, Math.floor((p % nxy) / nx), k);
-      if (z < lo) lo = z;
-      if (z > hi) hi = z;
+  let found = candidates(airway);
+  if (found.largest * voxelMl < CLASSIC.minLargestMl && airway.carinaZ !== null && found.big.length) {
+    // 分岐部は肺尖より足側にある。最大の空気の成分（肺）の上端より頭側で決めた分岐部は、気管の隣の空気との分かれ目を
+    // 取り違えたものなので、その高さより頭側の分かれ目を分岐部としない条件で気管を追い直す
+    const top = found.big.reduce((a, b) => (found.size(b) > found.size(a) ? b : a));
+    const zTop = found.zRange(top)[1];
+    if (found.size(top) * voxelMl >= CLASSIC.minLargestMl && airway.carinaZ > zTop) {
+      // components3d は訪れた所に 2 を書くので 1 に戻し、除いていた気管も戻す
+      for (let p = 0; p < data.length; p++) inside[p] = inside[p] || airway.labels[p] ? 1 : 0;
+      flags.clear();
+      airway = trackAirway(data, inside, grid, bodyX, flags, zTop);
+      flags.add("carina-retried");
+      found = candidates(airway);
     }
-    return lo <= airway.carinaZ && airway.carinaZ <= hi;
-  };
-  let largest = 0;
-  const big: number[] = [];
-  for (let c = 0; c < count; c++) if (size(c) * voxelMl >= CLASSIC.minLargestMl * (opts.minRatio ?? CLASSIC.minRatio)) big.push(c);
-  const spanning = big.filter(spansCarina);
-  for (const c of spanning) largest = Math.max(largest, size(c));
+  }
+  const { comps, size, spanning, largest } = found;
   if (largest * voxelMl < CLASSIC.minLargestMl) return { ok: false, reason: "no-lung" };
   const kept = spanning.filter((c) => size(c) >= (opts.minRatio ?? CLASSIC.minRatio) * largest);
 
@@ -345,7 +368,8 @@ interface Airway {
 }
 
 /** 頭側から気管の種を探し、断面の重なりをたどって分岐部と主気管支を追う。 */
-function trackAirway(data: Float32Array, inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags: Set<ClassicFlag>): Airway {
+/** carinaMaxZ を渡すと、その高さより頭側の分かれ目を分岐部としない（肺尖より上の、気管の隣の空気との分かれ目を除く）。 */
+function trackAirway(data: Float32Array, inside: Uint8Array, grid: Grid, bodyX: Float64Array, flags: Set<ClassicFlag>, carinaMaxZ: number | null): Airway {
   const [nx, ny] = grid.dims;
   const nxy = nx * ny;
   const px = pixelAreaMm2(grid);
@@ -486,7 +510,15 @@ function trackAirway(data: Float32Array, inside: Uint8Array, grid: Grid, bodyX: 
         const limit = Math.max(2, Math.round(CLASSIC.confirmMm / dz));
         const length = two.map((c) => survives(at, c.pixels, maxArea, limit));
         slice(k); // map をこの断面に戻す
-        if (length[0]! < limit || length[1]! < limit) {
+        const aboveLungs = carinaMaxZ !== null && world(grid, 2, (nx - 1) / 2, (ny - 1) / 2, k) > carinaMaxZ;
+        if (aboveLungs && length[0] === limit && length[1] === limit) {
+          // どちらも行き止まりでない: 最後まで追って、長く続く方（気管）を採る
+          const rest = order.length - at;
+          length[0] = survives(at, two[0]!.pixels, maxArea, rest);
+          length[1] = survives(at, two[1]!.pixels, maxArea, rest);
+          slice(k);
+        }
+        if (aboveLungs || length[0]! < limit || length[1]! < limit) {
           const main = length[1]! > length[0]! ? two[1]! : two[0]!;
           mark(k, main.pixels, L.TRACHEA);
           next.push(main.pixels);

@@ -101,6 +101,7 @@ export function flagText(t: Tr, flag: string): string {
     "touches-fov-edge": ["肺が画像の左右・前後の端に接しています。", "The lungs touch the edge of the field of view."],
     "no-trachea": ["気管が見つかりません。気道が肺に含まれている可能性があります。", "Trachea not found; airways may be included."],
     "no-carina": ["気管の分岐部が見つかりません。", "Carina not found."],
+    "carina-retried": ["気管の分岐部を肺の上端より上で検出したため、気管を追い直しました。気管と肺の上部を確かめてください。", "The carina was first detected above the lung apex, so the trachea was re-tracked. Check the trachea and the upper lungs."],
     "airway-leak": ["気道の追跡が肺へ漏れかけた所で止めました。気道の周りを確かめてください。", "Airway tracking was stopped at a possible leak."],
     "single-lung": ["片側の肺だけが見つかりました。", "Only one lung was found."],
     "lungs-were-connected": ["左右の肺がつながっていたので分けました。境目を確かめてください。", "Connected lungs were split; check the boundary."],
