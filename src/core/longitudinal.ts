@@ -6,7 +6,7 @@
  * - 目安は同じ文書の主張値。同じ装置・同じ条件の 2 時点にだけ当てはまり、文書自身が「まだ実証されていない」と書いている。
  * 進行・有意などの判定はしない。LAA% には容量補正をしない（決まった換算の式が無い）。
  */
-import { mismatches, type SavedRecord } from "./report";
+import { type FollowupReport, mismatches, type SavedRecord } from "./report";
 
 export const VOLUME_ADJUST_METHOD = "volume-adjust-baseline-v1";
 export const GUIDE_CITATION = "QIBA CT Lung Densitometry Profile (2020-09-04)";
@@ -72,4 +72,26 @@ export function changeGuide(baseline: SavedRecord, record: SavedRecord): ChangeG
       laaPercentPoints: record.threshold.hu === GUIDE.laaThresholdHu ? GUIDE.laaPercentPoints : null,
     },
   };
+}
+
+/** レポートに載せる容量補正の値。基準で計算できなければ null。 */
+export function followupReport(current: SavedRecord, baseline: SavedRecord): FollowupReport | null {
+  const b = region(baseline, "all");
+  const regions = ADJUST_REGIONS.flatMap((id) => {
+    const v = volumeAdjust(current, baseline, id);
+    return v ? [{ id, ...v }] : [];
+  });
+  if (!b || !regions.some((r) => r.id === "all")) return null;
+  return { method: VOLUME_ADJUST_METHOD, baseline: { studyDate: baseline.studyDate, volumeMl: b.volumeMl, perc15: b.perc15 }, regions, comparable: comparable(baseline, current) };
+}
+
+/** 検査日（YYYYMMDD）の差 [日]。どちらかが読めなければ null。 */
+export function daysBetween(from: string | null, to: string | null): number | null {
+  const parse = (d: string | null) => {
+    const m = /^(\d{4})(\d{2})(\d{2})$/.exec(d ?? "");
+    return m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+  };
+  const a = parse(from);
+  const b = parse(to);
+  return a === null || b === null ? null : Math.round((b - a) / 86400000);
 }

@@ -75,6 +75,16 @@
       }
     },
     {
+      "name": "get_history",
+      "description": "Return saved lung densitometry records of this patient and the current result for follow-up comparison (read only): days from the baseline record, LAA%, Perc15, lung volume, volume-adjusted Perc15, and settings that differ from the baseline. No dates, names or IDs.",
+      "effect": "read",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
       "name": "get_histogram",
       "description": "Return the lung CT value histogram in 50 HU bins for the computed results (read only).",
       "effect": "read",

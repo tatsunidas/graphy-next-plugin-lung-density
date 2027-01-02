@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /** 画面を実際に開き、既定のまま（分割の方式だけ簡易へ切り替えて）最後まで操作する。 */
+import type { SavedRecord } from "../src/core/report";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { aiTools } from "../src/ai/tools";
 import { forgetStates, sessionFor } from "../src/host/session";
@@ -52,6 +53,8 @@ type HostOptions = PhantomOptions & {
   noise?: number[];
   /** 本体の「プラグイン全体の設定」（複数の窓で共有する）。 */
   settings?: { value: Record<string, unknown> };
+  /** 患者の保存領域に、最初から入っている中身（前の検査の記録）。 */
+  store?: string;
 };
 
 function fakeHost(o: HostOptions = {}) {
@@ -67,7 +70,7 @@ function fakeHost(o: HostOptions = {}) {
   const worldToIndex = [1 / m[0]!, 0, 0, -m[3]! / m[0]!, 0, 1 / m[5]!, 0, -m[7]! / m[5]!, 0, 0, 1 / m[10]!, -m[11]! / m[10]!, 0, 0, 0, 1];
   const calls: Record<string, unknown[]> = {};
   const log = (name: string, x: unknown) => (calls[name] ??= []).push(x);
-  let store: string | null = null;
+  let store: string | null = o.store ?? null;
   const target = {
     tileId: "t1", patientKey: "PK", studyUid: "1.1", studyDate: "20261201", seriesUid: o.seriesUid ?? "1.2", seriesLabel: "CHEST", imageId: "x",
     sopInstanceUid: "1.3", apiBase: "", kind: "image", sliceIndex: 76, sliceCount: nz, modality: o.modality ?? "CT",
@@ -462,7 +465,7 @@ describe("AI ツール", () => {
   it("患者の情報を返さず、4 KB に収まる", { timeout: 60000 }, async () => {
     const { host } = fakeHost();
     expect(await aiTools.get_results!({}, host)).toEqual({ ok: false, reason: "not-measured" });
-    for (const name of ["compute_density", "get_results", "get_histogram", "get_conditions"]) {
+    for (const name of ["compute_density", "get_results", "get_histogram", "get_conditions", "get_history"]) {
       const out = await aiTools[name]!({}, host);
       const text = JSON.stringify(out);
       expect((out as { ok: boolean }).ok, name).toBe(true);
@@ -706,5 +709,163 @@ describe("再構成関数の正規化", () => {
     await done();
     expect(status()).toContain("模様が無い");
     expect(f.calls.saveSettings).toBeUndefined();
+  });
+});
+
+describe("経時比較（容量補正と測定誤差の目安）", () => {
+  const tags = (o: Record<string, string>) => async () => ({ ok: true, json: async () => Object.entries(o).map(([name, value]) => ({ depth: 0, name, value })) });
+  const scanner = { Manufacturer: "GE MEDICAL SYSTEMS", ManufacturerModelName: "LightSpeed16", SliceThickness: "1.25", ConvolutionKernel: "STANDARD", KVP: "120" };
+  const lastCsv = (calls: Record<string, unknown[]>) => new TextDecoder().decode((calls.saveAs!.at(-1) as { bytes: Uint8Array }).bytes);
+  const historyRows = () => Array.from($("ld-history")!.querySelectorAll("tr")).map((r) => Array.from(r.querySelectorAll("th,td")).map((c) => c.textContent!));
+  const notes = (id: string) => Array.from(document.querySelectorAll(`[data-testid="${id}"]`)).map((n) => n.textContent!);
+
+  async function analyze(f: ReturnType<typeof fakeHost>) {
+    document.body.innerHTML = "";
+    activate(f.host);
+    $<HTMLInputElement>("ld-mode-classic")!.click();
+    click("ld-run");
+    await done();
+  }
+  async function openCompare() {
+    click("ld-tab-compare");
+    await vi.waitFor(() => expect($("ld-compare")!.childElementCount).toBeGreaterThan(0));
+  }
+  /** 今回と同じ解析の記録を 1 件作って返す（条件・方法・版が今回と同じになる）。 */
+  async function template(): Promise<SavedRecord> {
+    const f = fakeHost({ seriesUid: "8.0" });
+    await analyze(f);
+    click("ld-tab-compare");
+    click("ld-save-record");
+    await done();
+    forgetStates();
+    return JSON.parse(f.store()!).records[0];
+  }
+  const scaled = (r: SavedRecord, over: Partial<SavedRecord>, volume: number, perc15Shift: number): SavedRecord => ({
+    ...r, ...over, regions: r.regions.map((x) => ({ ...x, volumeMl: x.volumeMl * volume, perc15: x.perc15 + perc15Shift })),
+  });
+
+  beforeEach(() => vi.stubGlobal("fetch", tags(scanner)));
+
+  it("記録 0 件・自分の系列の記録だけ: 次の一手の文が出て、出力は今までと同じ", { timeout: 60000 }, async () => {
+    const f = fakeHost();
+    await analyze(f);
+    await openCompare();
+    expect($("ld-history-empty")!.textContent).toContain("今回の数値を記録する");
+    expect($("ld-baseline")).toBeNull();
+    expect(historyRows()[0]).not.toContain("Perc15 容量補正後");
+    click("ld-save-record");
+    await done();
+    await vi.waitFor(() => expect($("ld-history-no-baseline")!.textContent).toContain("比べる相手の記録がありません"));
+    expect($("ld-history-empty")).toBeNull();
+    expect($("ld-baseline")).toBeNull();
+    expect(notes("ld-change")).toHaveLength(0);
+    click("ld-out-csv");
+    await done();
+    expect(lastCsv(f.calls)).not.toMatch(/volume_adjust/);
+    click("ld-out-sr");
+    await done();
+    expect(JSON.stringify(f.calls.sr!.at(-1))).not.toContain("Volume adjustment");
+    expect(await aiTools.get_history!({}, f.host)).toMatchObject({ ok: true, records: 1, hasBaseline: false, currentMinusBaseline: null });
+  });
+
+  it("既定のまま: 条件が同じ最も古い記録が基準になり、容量補正後の値・差・目安が出る。条件の違う記録・肺容積の無い記録には出ない", { timeout: 120000 }, async () => {
+    const t0 = await template();
+    const all = t0.regions.find((x) => x.id === "all")!;
+    // 前の検査: 肺容積が今回の 1/1.25 倍、Perc15 は今回より 30 HU 高い（質量を保って縮めた肺に近い）
+    const older = scaled(t0, { seriesUid: "9.1", studyDate: "20250601" }, 1 / 1.25, 30);
+    const middle = scaled(t0, { seriesUid: "9.2", studyDate: "20260101" }, 1, 0);
+    const sharp = scaled(t0, { seriesUid: "9.3", studyDate: "20240101", conditions: { ...t0.conditions, kernel: "LUNG" } }, 1, 0);
+    const noVolume = { ...t0, seriesUid: "9.4", studyDate: "20251001", regions: t0.regions.map(({ volumeMl: _v, ...x }) => x) } as unknown as SavedRecord;
+    const f = fakeHost({ store: JSON.stringify({ records: [middle, older, sharp, noVolume] }) });
+    await analyze(f);
+    await openCompare();
+
+    // 既定の基準は、条件が同じ記録のうち最も古い 2025-06-01（もっと古い 2024 年の記録は再構成関数が違う）
+    expect($<HTMLSelectElement>("ld-baseline")!.value).toBe("9.1");
+    expect(Array.from($<HTMLSelectElement>("ld-baseline")!.options).map((o) => o.value)).toEqual(["9.3", "9.1", "9.2"]); // 肺容積の無い記録は候補にしない
+    const rows = historyRows();
+    const col = rows[0]!.indexOf("Perc15 容量補正後");
+    expect(col).toBeGreaterThan(0);
+    const by = (label: string) => rows.find((r) => r[0]!.startsWith(label))!;
+    expect(by("2025-06-01")[0]).toContain("［基準］");
+    // 期待値は記録の数値から手で計算する: (Perc15 + 1000) × 1.25 − 1000
+    const expected = (all.perc15 + 1000) * 1.25 - 1000;
+    expect(Number(by("今回")[col])).toBeCloseTo(expected, 1);
+    expect(Number(by("2025-06-01")[col])).toBeCloseTo(all.perc15 + 30, 1);
+    expect(by("2024-01-01")[col]).toBe("—");
+    expect(by("2025-10-01")[col]).toBe("—");
+    expect(by("今回")[rows[0]!.indexOf("Perc15")]).toBe(String(all.perc15)); // 原値はそのまま
+
+    const change = notes("ld-change");
+    expect(change).toHaveLength(2); // 2026-01-01 と今回
+    const mine = change.find((x) => x.startsWith("今回"))!;
+    expect(mine).toContain("Perc15 -30 HU（補正なし。目安 18 HU）");
+    expect(mine).toContain(`${(expected - (all.perc15 + 30)).toFixed(1).replace(/^(?=\d)/, "+")} HU（容量補正後。目安 11 HU）`);
+    expect(mine).toContain("（目安 3.7）");
+    expect(mine).toContain("肺容積は基準の 1.25 倍");
+    expect(mine).not.toMatch(/進行|有意|悪化|改善/);
+    const unavailable = notes("ld-change-unavailable");
+    expect(unavailable.find((x) => x.startsWith("2024-01-01"))).toContain("kernel");
+    expect(unavailable.find((x) => x.startsWith("2025-10-01"))).toContain("計算できません");
+    expect($("ld-history-method")!.textContent).toContain("まだ実証されていない");
+    expect($("ld-history-method")!.textContent).toContain("質量が変わらないと仮定");
+
+    // 出力: CSV・SR・PDF に、基準と方法と値
+    click("ld-out-csv");
+    await done();
+    const csv = lastCsv(f.calls);
+    expect(csv.split("\r\n")[0]).toMatch(/,perc15_HU_volume_adjusted$/);
+    expect(csv.split("\r\n").find((l) => l.startsWith("both lungs"))!.split(",").at(-1)).toBe(expected.toFixed(1));
+    expect(csv).toContain("# volume_adjustment: volume-adjust-baseline-v1");
+    expect(csv).toContain("baseline: study date 20250601");
+    click("ld-out-sr");
+    await done();
+    expect(JSON.stringify(f.calls.sr!.at(-1))).toContain(`both lungs: volume-adjusted Perc15 ${expected.toFixed(1)} HU`);
+
+    // 読み取りツール: 画面と同じ値。検査日・UID は返さない
+    const out = (await aiTools.get_history!({}, f.host)) as { rows: unknown[][]; columns: string[]; currentMinusBaseline: Record<string, number>; records: number };
+    const text = JSON.stringify(out);
+    expect(text).toContain("2020-09-04"); // 文書の版の日付だけ
+    expect(text).not.toMatch(/SECRET|CHEST|20261201|20250601|20260101|20240101|20251001|2026-12|2025-06|PK|"9\.[1-4]"|"1\.2"/);
+    expect(new TextEncoder().encode(text).length).toBeLessThan(4096);
+    const depth = (v: unknown): number => (v && typeof v === "object" ? 1 + Math.max(0, ...Object.values(v).map(depth)) : 0);
+    expect(depth(out)).toBeLessThanOrEqual(3);
+    expect(out.records).toBe(5);
+    const current = out.rows.find((r) => r[out.columns.indexOf("isCurrent")] === true)!;
+    expect(current[out.columns.indexOf("perc15VolumeAdjustedHU")]).toBeCloseTo(expected, 1);
+    expect(current[out.columns.indexOf("daysFromBaseline")]).toBe(548); // 2025-06-01 → 2026-12-01
+    expect(out.rows.find((r) => r[out.columns.indexOf("isBaseline")] === true)![out.columns.indexOf("daysFromBaseline")]).toBe(0);
+    expect(out.rows.find((r) => String(r[out.columns.indexOf("differsFromBaseline")]).includes("kernel"))![out.columns.indexOf("perc15VolumeAdjustedHU")]).toBeNull();
+    expect(out.currentMinusBaseline.perc15RawHU).toBe(-30);
+    expect(out.currentMinusBaseline.perc15VolumeAdjustedHU).toBeCloseTo(expected - (all.perc15 + 30), 1);
+
+    // 基準を選び直すと値が変わる。条件の違う記録を基準にすると、今回には補正値も目安も出ない
+    const pick = (uid: string) => {
+      const sel = $<HTMLSelectElement>("ld-baseline")!;
+      sel.value = uid;
+      sel.dispatchEvent(new Event("change"));
+    };
+    pick("9.2");
+    await vi.waitFor(() => expect(historyRows().find((r) => r[0]!.startsWith("2026-01-01"))![0]).toContain("［基準］"));
+    expect(Number(historyRows().find((r) => r[0]!.startsWith("今回"))![col])).toBeCloseTo(all.perc15, 1);
+    pick("9.3");
+    await vi.waitFor(() => expect(historyRows().find((r) => r[0]!.startsWith("2024-01-01"))![0]).toContain("［基準］"));
+    expect(historyRows().find((r) => r[0]!.startsWith("今回"))![col]).toBe("—");
+    expect(notes("ld-change")).toHaveLength(0);
+    expect(notes("ld-change-unavailable").find((x) => x.startsWith("今回"))).toContain("kernel");
+  });
+
+  it("条件が同じ記録が無いとき: 基準を自動で選ばず、理由を出す", { timeout: 60000 }, async () => {
+    const t0 = await template();
+    const sharp = scaled(t0, { seriesUid: "9.3", studyDate: "20240101", conditions: { ...t0.conditions, kernel: "LUNG" } }, 1, 0);
+    const f = fakeHost({ store: JSON.stringify({ records: [sharp] }) });
+    await analyze(f);
+    await openCompare();
+    expect($<HTMLSelectElement>("ld-baseline")!.value).toBe("");
+    expect($("ld-history-no-baseline")!.textContent).toContain("条件が同じ記録が無い");
+    expect(historyRows()[0]).not.toContain("Perc15 容量補正後");
+    click("ld-out-csv");
+    await done();
+    expect(lastCsv(f.calls)).not.toMatch(/volume_adjust/);
   });
 });
