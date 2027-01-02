@@ -1,7 +1,7 @@
 /** 結果の記録と、CSV・SR・前回比較。患者の名前・ID は含めない（印刷用のレポートは reportHtml.ts）。 */
 import type { SrMeasurementGroup } from "../../graphy-plugin";
 import type { Conditions, Warning } from "./conditions";
-import type { DensityResult, RegionStats, Threshold } from "./indices";
+import type { DensityResult, Operator, RegionStats, Threshold } from "./indices";
 import { NORM_CITATION } from "./kernelNorm";
 import type { NormReference } from "./normReference";
 import type { TracheaAir } from "./tracheaAir";
@@ -39,8 +39,30 @@ export interface FollowupReport {
   comparable: boolean;
 }
 
+/** 呼吸の相。利用者がシリーズごとに選ぶ（画像の属性からは決めない）。 */
+export type Phase = "inspiration" | "expiration";
+
+/** 吸気・呼気の組の指標。組にできる相手の記録があるときだけ。判定の語は持たない。 */
+export interface RespiratoryReport {
+  method: string;
+  /** 今回のシリーズの相（相手は反対の相）。 */
+  currentPhase: Phase;
+  /** 呼気の低吸収域のしきい値（HU と「未満・以下」）。 */
+  threshold: Threshold;
+  /** 全肺・右肺・左肺と、両方にある肺葉。 */
+  regions: { id: string; inspVolumeMl: number; inspMeanHu: number; expVolumeMl: number; expMeanHu: number; expLowPercent: number; meanRatio: number }[];
+  sameStudyDate: boolean;
+  /** 全肺で、呼気の肺容積が吸気以上（相の指定が逆かもしれない）。 */
+  expVolumeNotSmaller: boolean;
+}
+
 export interface Report {
   density: DensityResult;
+  /** 呼吸の相（指定なしなら無い）と、呼気のしきい値の「未満・以下」（無ければ未満）。 */
+  phase?: Phase;
+  expOperator?: Operator;
+  /** 組にできる相手の記録が無ければ無い。 */
+  respiratory?: RespiratoryReport;
   /** 基準の記録が無ければ無い。 */
   followup?: FollowupReport;
   /** 正規化していなければ無い。 */
@@ -192,7 +214,11 @@ export interface SavedRecord {
   methodDetail: string;
   pluginVersion: string;
   conditions: Conditions;
-  regions: Pick<RegionStats, "id" | "laaPercent" | "perc15" | "volumeMl">[];
+  /** meanHu・expLowPercent は古い記録には無い。expLowPercent は −856 HU 未満（expOperator が "<=" なら以下）の割合 [%]。 */
+  regions: (Pick<RegionStats, "id" | "laaPercent" | "perc15" | "volumeMl"> & { meanHu?: number; expLowPercent?: number })[];
+  /** 呼吸の相（指定なしなら無い）。 */
+  phase?: Phase;
+  expOperator?: Operator;
   /** 肺野の境界の決め方。古い記録には無い（定義が分からない）。 */
   zoneSource?: ZoneBoundaries["source"];
   /** 再構成関数の正規化をした値（していなければ無い）。 */
@@ -204,6 +230,10 @@ export function sameNormalization(a: NormReport | undefined, b: NormReport | und
   return !!a && !!b && a.method === b.method && a.reference.energies.length === b.reference.energies.length && a.reference.energies.every((e, i) => e === b.reference.energies[i]);
 }
 
+/** −856 HU 未満（operator が "<=" なら以下）の割合 [%]。 */
+export const expLowPercent = (x: Pick<RegionStats, "voxels" | "below856Voxels" | "at856Voxels">, operator: Operator): number =>
+  (100 * (x.below856Voxels + (operator === "<=" ? x.at856Voxels : 0))) / x.voxels;
+
 export function toRecord(r: Report, studyDate: string | null, seriesUid: string, savedAt: string): SavedRecord {
   return {
     studyDate,
@@ -214,7 +244,9 @@ export function toRecord(r: Report, studyDate: string | null, seriesUid: string,
     methodDetail: r.provenance.methodDetail,
     pluginVersion: r.provenance.pluginVersion,
     conditions: r.conditions,
-    regions: r.density.regions.map(({ id, laaPercent, perc15, volumeMl }) => ({ id, laaPercent, perc15, volumeMl })),
+    regions: r.density.regions.map((x) => ({ id: x.id, laaPercent: x.laaPercent, perc15: x.perc15, volumeMl: x.volumeMl, meanHu: x.meanHu, expLowPercent: expLowPercent(x, r.expOperator ?? "<") })),
+    ...(r.phase ? { phase: r.phase } : {}),
+    expOperator: r.expOperator ?? "<",
     ...(r.density.zones ? { zoneSource: r.density.zones.source } : {}),
     ...(r.normalized ? { normalized: r.normalized } : {}),
   };
@@ -231,8 +263,15 @@ export function upsertRecord(records: SavedRecord[], next: SavedRecord): SavedRe
   return [...records.filter((r) => r.seriesUid !== next.seriesUid), next];
 }
 
-/** 2 つの記録の前提の違い。空でなければ、差を経時変化として読めない。 */
+/** 2 つの記録の前提の違い。空でなければ、差を経時変化として読めない。片方だけが呼気の組も、経時変化としては読めない。 */
 export function mismatches(a: SavedRecord, b: SavedRecord): string[] {
+  const out = conditionMismatches(a, b);
+  if ((a.phase === "expiration") !== (b.phase === "expiration")) out.push("respiratory phase");
+  return out;
+}
+
+/** 解析と撮影の条件の違い（呼吸の相は見ない）。 */
+export function conditionMismatches(a: SavedRecord, b: SavedRecord): string[] {
   const out: string[] = [];
   const pairs: Array<[string, unknown, unknown]> = [
     ["threshold", thresholdText(a.threshold), thresholdText(b.threshold)],

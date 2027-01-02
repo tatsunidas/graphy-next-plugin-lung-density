@@ -17,6 +17,8 @@ export interface Threshold {
   operator: Operator;
 }
 export const DEFAULT_THRESHOLD: Threshold = { hu: -950, operator: "<" };
+/** 呼気の低吸収域のしきい値（吸気で正常に膨らんだ肺の平均の CT 値とされる値）。 */
+export const EXP_THRESHOLD_HU = -856;
 
 /** ヒストグラムの範囲（整数 HU）。外の値は端に寄せる（パーセンタイルの順位は保たれる）。 */
 export const HIST_MIN = -1100;
@@ -34,6 +36,9 @@ export interface RegionStats {
   perc15: number;
   perc1: number;
   meanHu: number;
+  /** −856 HU 未満のボクセル数と、ちょうど −856 HU のボクセル数（呼気の指標用。「未満・以下」は使う側で選ぶ）。 */
+  below856Voxels: number;
+  at856Voxels: number;
   /** Gas Fraction の平均 = 肺のボクセルの CT 値 ÷ (−1000) の平均（単位なし。平均 HU ÷ (−1000) と同じ値）。 */
   gasFraction: number;
 }
@@ -78,6 +83,8 @@ export function computeDensity(
   const count = new Float64Array(cells);
   const laa = new Float64Array(cells);
   const sum = new Float64Array(cells);
+  const below856 = new Float64Array(cells);
+  const at856 = new Float64Array(cells);
   const inclusive = threshold.operator === "<=";
   let floor = 0;
   let lungTotal = 0;
@@ -95,6 +102,8 @@ export function computeDensity(
         count[c]!++;
         sum[c]! += v;
         if (v < threshold.hu || (inclusive && v === threshold.hu)) laa[c]!++;
+        if (v < EXP_THRESHOLD_HU) below856[c]!++;
+        else if (v === EXP_THRESHOLD_HU) at856[c]!++;
         if (v <= -1024) floor++;
         lungTotal++;
       }
@@ -107,6 +116,8 @@ export function computeDensity(
     let n = 0;
     let low = 0;
     let total = 0;
+    let b856 = 0;
+    let a856 = 0;
     for (const label of labelSet) {
       for (let zz = 0; zz < ZONES; zz++) {
         if (zone !== null && zz !== zone) continue;
@@ -115,6 +126,8 @@ export function computeDensity(
         n += count[c]!;
         low += laa[c]!;
         total += sum[c]!;
+        b856 += below856[c]!;
+        a856 += at856[c]!;
         for (let b = 0; b < BINS; b++) h[b]! += hist[c * BINS + b]!;
       }
     }
@@ -131,6 +144,8 @@ export function computeDensity(
         perc15: percentile(h, n, 15),
         perc1: percentile(h, n, 1),
         meanHu: total / n,
+        below856Voxels: b856,
+        at856Voxels: a856,
         gasFraction: total / n / -1000,
       },
     };
