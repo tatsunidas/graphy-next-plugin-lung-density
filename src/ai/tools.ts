@@ -7,6 +7,7 @@ import { warnings } from "../core/conditions";
 import { DEFAULT_THRESHOLD, HIST_MIN, type DensityResult, type Threshold } from "../core/indices";
 import { changeGuide, comparable, daysBetween, GUIDE, GUIDE_CITATION, VOLUME_ADJUST_METHOD, volumeAdjust } from "../core/longitudinal";
 import { mismatches, type SavedRecord } from "../core/report";
+import { PAIR_METHOD, partnerProblems } from "../core/respiratory";
 import { Refusal, sessionFor, type Session } from "../host/session";
 
 /** 経時比較で返す記録の数の上限（結果を 4 KB に収める。新しい方から）。 */
@@ -122,6 +123,28 @@ export const aiTools: Record<string, (args: Record<string, unknown>, host: Plugi
           ? { perc15RawHU: g.perc15RawDiffHu, perc15VolumeAdjustedHU: round(g.perc15AdjustedDiffHu, 1), laaPercentPoints: num(g.laaDiffPoints, 2), volumeRatio: round(g.volumeRatio, 3) }
           : null,
         guide: { source: `${GUIDE_CITATION}; claims not yet demonstrated`, perc15RawHU: GUIDE.perc15RawHu, perc15VolumeAdjustedHU: GUIDE.perc15AdjustedHu, laaPercentPointsAtMinus950HU: GUIDE.laaPercentPoints },
+      };
+    }),
+
+  // 吸気・呼気の組の指標。検査日・UID は返さない
+  get_respiratory_pair: (_args, host) =>
+    guarded(async () => {
+      const session = open(host);
+      if (!session.s.density) return { ok: false, reason: "not-measured" };
+      const { current, candidates, partner, report } = await session.pair();
+      const base = { researchUseOnly: true, method: PAIR_METHOD, phase: current?.phase ?? null };
+      if (!current?.phase) return { ok: false, reason: "phase-not-assigned", ...base, note: "The reader assigns inspiration or expiration to each series in the plugin window; it is not taken from image attributes." };
+      if (!partner) return { ok: false, reason: candidates.length ? "partner-not-chosen" : "no-partner-record", ...base, candidateRecords: candidates.length, pairableRecords: candidates.filter((c) => !c.problems.length).length };
+      if (!report) return { ok: false, reason: "not-pairable", ...base, problems: partnerProblems(current, partner).join(", ") };
+      return {
+        ok: true,
+        ...base,
+        threshold: `${report.threshold.operator} ${report.threshold.hu} HU`,
+        note: "expLowPercent = percent of lung voxels below the threshold on the expiratory scan; expInspMeanRatio = mean lung HU (expiration) / mean lung HU (inspiration). No registration. No judgment of normal or abnormal is made.",
+        sameStudyDate: report.sameStudyDate,
+        expVolumeNotSmaller: report.expVolumeNotSmaller,
+        columns: ["region", "inspVolumeMl", "inspMeanHU", "expVolumeMl", "expMeanHU", "expLowPercent", "expInspMeanRatio"],
+        rows: report.regions.map((x) => [x.id, round(x.inspVolumeMl, 0), round(x.inspMeanHu, 1), round(x.expVolumeMl, 0), round(x.expMeanHu, 1), round(x.expLowPercent, 2), round(x.meanRatio, 3)]),
       };
     }),
 

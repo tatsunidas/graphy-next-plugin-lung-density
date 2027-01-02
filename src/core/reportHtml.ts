@@ -5,7 +5,7 @@
 import { flagText, type Tr, warningText } from "../ui/text";
 import { type PatientInfo, sexLabel } from "./patient";
 import { REFERENCES, REFERENCE_THRESHOLD_HU, position } from "./references";
-import { followupText, normText, REGION_NAMES, type Report, thresholdText } from "./report";
+import { followupText, normText, pairText, REGION_NAMES, type Report, thresholdText } from "./report";
 import { GAS_STOPS } from "./render";
 import type { Plane } from "./planes";
 
@@ -197,6 +197,10 @@ ${pairs([
     ...(r.followup
       ? ([[t("容量補正（基準の時点の肺容積へ換算）", "Volume adjustment (to the baseline lung volume)"),
           `${r.followup.regions.map((x) => `${t(REGION_NAMES[x.id]!.ja, REGION_NAMES[x.id]!.en)}: Perc15 ${x.perc15Hu.toFixed(1)} HU`).join(" / ")} — ${followupText(r.followup)}`]] as [string, string][])
+      : []),
+    ...(r.respiratory
+      ? ([[t("吸気・呼気の組", "Inspiration–expiration pair"),
+          `${r.respiratory.regions.map((x) => `${t(REGION_NAMES[x.id]!.ja, REGION_NAMES[x.id]!.en)}: ${t("呼気の低吸収域", "expiratory low attenuation")} ${x.expLowPercent.toFixed(1)} %, ${t("呼気/吸気の平均肺密度比", "exp/insp mean lung density ratio")} ${x.meanRatio.toFixed(3)}`).join(" / ")} — ${pairText(r.respiratory)}`]] as [string, string][])
       : []),
     [t("ボクセル", "Voxel"), `${prov.voxelMm.map((v) => v.toFixed(3)).join(" × ")} mm`],
     [t("気管内の空気", "Tracheal air"), r.tracheaAir ? `${num(r.tracheaAir.meanHu)} HU（SD ${num(r.tracheaAir.sdHu)}）` : t("測定していない", "not measured")],

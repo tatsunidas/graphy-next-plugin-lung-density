@@ -10,13 +10,14 @@ import { withMiddleBottom, withMiddleTop, zoneSliceRanges } from "../core/zones"
 import { NORM_CITATION } from "../core/kernelNorm";
 import { defaultName, MAX_REFERENCES, NAME_MAX, type NormMismatch, type NormReference, registerCautions } from "../core/normReference";
 import { changeGuide, comparable, GUIDE_CITATION, volumeAdjust } from "../core/longitudinal";
-import { mismatches, REGION_NAMES, sameNormalization, type SavedRecord, thresholdText } from "../core/report";
+import { mismatches, type Phase, REGION_NAMES, sameNormalization, type SavedRecord, thresholdText } from "../core/report";
+import { EXP_THRESHOLD_HU } from "../core/indices";
 import { type EnvProblem, guessRole, PLUGIN_VERSION, Refusal, sessionFor } from "../host/session";
 import { button, COLORS, el, input, note, row, select, table } from "./dom";
 import { drawHistogram, HIST_COLORS, type HistId } from "./histogram";
 import { flagText, refusalText, stageText, translator, warningText } from "./text";
 
-type Tab = "lungs" | "results" | "compare";
+type Tab = "lungs" | "results" | "compare" | "pair";
 type Mode = "lobes-orch" | "lobes-ai" | "classic" | "imported";
 
 // 0 に丸まる負の値を「-0.0」にしない
@@ -1011,13 +1012,108 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       }
     };
     void refresh().catch((e) => say(String(e instanceof Error ? e.message : e), true));
+    return [row(saveRecordButton()), holder];
+  }
+
+  function saveRecordButton(): HTMLButtonElement {
     const save = button(t("今回の数値を記録する", "Save this result"), "ld-save-record", () =>
       void run(t("保存しています", "Saving"), async () => {
         await session.saveRecord();
         return t("記録しました（数値と撮影条件だけを保存します）。", "Saved (numbers and settings only).");
       }));
     save.disabled = working || !s.density;
-    return [row(save), holder];
+    return save;
+  }
+
+  // ---- 中央 ④ 吸気・呼気 ------------------------------------------------------
+
+  function pairTab(): Node[] {
+    const holder = el("div", { testid: "ld-pair", style: "display:flex;flex-direction:column;gap:8px" });
+    const dateText = (r: SavedRecord) => (r.studyDate ? dicomDate(r.studyDate) || r.studyDate : t("日付不明", "no date"));
+    const phaseName = (p: Phase) => (p === "inspiration" ? t("吸気", "inspiration") : t("呼気", "expiration"));
+    const refresh = async () => {
+      const { current, candidates, partner, report } = await session.pair();
+      holder.replaceChildren();
+      if (!current) {
+        holder.append(note(t("先に「① 抽出」から解析してください。", "Run the analysis first (tab 1)."), undefined, "ld-pair-not-measured"));
+        return;
+      }
+      if (!current.phase) {
+        holder.append(note(t(
+          "このシリーズの呼吸の相が「指定なし」です。手順: 1. 上の欄で、吸気か呼気を選ぶ　→　2. 上の「今回の数値を記録する」で記録する　→　3. 反対の相のシリーズを開き、同じように相を選んで解析する。吸気と呼気がそろうと、ここに組の指標が出ます。",
+          "The respiratory phase of this series is not assigned. Steps: 1. choose inspiration or expiration above; 2. save this result with the button above; 3. open the series of the opposite phase, choose its phase and analyze it. The pair indices appear here once both exist."),
+          undefined, "ld-pair-no-phase"));
+        return;
+      }
+      const other = phaseName(current.phase === "inspiration" ? "expiration" : "inspiration");
+      holder.append(note(t(`このシリーズ: ${phaseName(current.phase)}（利用者の指定）`, `This series: ${phaseName(current.phase)} (assigned by the reader)`), COLORS.text, "ld-pair-phase"));
+      if (!candidates.length) {
+        holder.append(note(t(
+          `${other}の記録がまだありません。このシリーズを上の「今回の数値を記録する」で記録してから、${other}のシリーズを開き、相を「${other}」にして解析すると、組の指標が出ます。片方だけでは値を出しません。`,
+          `There is no saved ${other} record yet. Save this result with the button above, then open the ${other} series, assign its phase and analyze it. No value is shown from one phase alone.`),
+          undefined, "ld-pair-no-partner"));
+        return;
+      }
+      const label = (c: { record: SavedRecord; problems: string[] }): [string, string] => [c.record.seriesUid,
+        `${dateText(c.record)} — ${t("肺容積", "volume")} ${fmt(c.record.regions.find((x) => x.id === "all")?.volumeMl, 0)} mL${c.problems.length ? t("（組にできません）", " (cannot be paired)") : ""}`];
+      const picker = select("ld-partner", [...(partner ? [] : [["", t("— 選んでいません —", "— none —")] as [string, string]]), ...candidates.map(label)], partner?.seriesUid ?? "", (v) => {
+        s.partnerUid = v || null;
+        render();
+      });
+      holder.append(row(el("span", { textContent: t(`組にする${other}の記録`, `${other} record to pair with`) }), picker));
+      if (!partner) {
+        holder.append(note(t(
+          `検査日が同じで組にできる${other}の記録が、ちょうど 1 つではありません。自動では選んでいません。上の欄で選んでください。`,
+          `There is not exactly one pairable ${other} record with the same study date, so none was chosen automatically. Pick one above.`),
+          undefined, "ld-pair-not-chosen"));
+        return;
+      }
+      if (!report) {
+        const problems = candidates.find((c) => c.record === partner)?.problems ?? [];
+        holder.append(note(problems.includes("no-mean")
+          ? t(`選んだ${other}の記録に平均 CT 値などが無いため、組にできません（古い版で保存した記録です）。${other}のシリーズを開いて解析し、記録し直してください。`,
+              `The chosen ${other} record lacks the mean CT value (saved by an older version), so it cannot be paired. Open that series, analyze and save it again.`)
+          : `${t("吸気と呼気で条件が違う（または不明な）ため、組の指標を出しません", "Settings differ (or are unknown) between inspiration and expiration, so no pair index is shown")} — ${problems.join(", ")}`,
+          COLORS.warn, "ld-pair-unavailable"));
+        return;
+      }
+      const op = report.threshold.operator === "<" ? t("未満", "below") : t("以下", "at or below");
+      const pairTable = table("ld-pair-table", [t("領域", "Region"), t("吸気 肺容積 mL", "Insp volume mL"), t("吸気 平均 CT 値 HU", "Insp mean HU"), t("呼気 肺容積 mL", "Exp volume mL"), t("呼気 平均 CT 値 HU", "Exp mean HU"),
+        t(`呼気の ${report.threshold.hu} HU ${op} %`, `Exp % ${op} ${report.threshold.hu} HU`), t("呼気/吸気 平均肺密度比", "Exp/insp mean lung density ratio")],
+        report.regions.map((x) => [t(REGION_NAMES[x.id]!.ja, REGION_NAMES[x.id]!.en), fmt(x.inspVolumeMl, 0), fmt(x.inspMeanHu, 1), fmt(x.expVolumeMl, 0), fmt(x.expMeanHu, 1), fmt(x.expLowPercent, 1), fmt(x.meanRatio, 3)]));
+      pairTable.querySelectorAll<HTMLElement>("tr > :first-child").forEach((c) => (c.style.whiteSpace = "nowrap"));
+      holder.append(pairTable);
+      if (report.expVolumeNotSmaller) {
+        holder.append(note(t("⚠ 呼気の肺容積が吸気以上です。吸気・呼気の指定が逆になっていないか、息が吐けているか、肺が撮影範囲に入っているかを確かめてください（自動では入れ替えません）。",
+          "⚠ The expiratory lung volume is not smaller than the inspiratory one. Check the phase assignment, the expiratory effort and the scan range (phases are not swapped automatically)."), COLORS.warn, "ld-pair-volume-warning"));
+      }
+      if (!report.sameStudyDate) {
+        holder.append(note(t("⚠ 吸気と呼気の検査日が違います（または不明です）。同じ検査の組かを確かめてください。", "⚠ The study dates of inspiration and expiration differ (or are unknown). Check that they belong together."), COLORS.warn, "ld-pair-date-warning"));
+      }
+      holder.append(note(t(
+        `呼気の低吸収域の割合 ＝ 呼気の肺のボクセルのうち ${report.threshold.hu} HU ${op}の割合。呼気/吸気の平均肺密度比 ＝ 呼気の肺の平均 CT 値 ÷ 吸気の肺の平均 CT 値（HU のまま割ります）。` +
+        `位置合わせはせず、領域ごとの値を比べています。吸気・呼気は利用者の指定です。正常・異常の判定はしません。値は息止めの深さ・再構成関数・スライス厚で変わります。` +
+        `公開データ（息止めの吸気・呼気 18 組、1 メーカー、鋭い再構成関数、スライス厚 2 mm。標準の撮影条件ではありません）では、割合は 10〜50 %（中央値 23 %）、比は 0.84〜1.00（中央値 0.92）でした。`,
+        `Expiratory low attenuation = percent of expiratory lung voxels ${op} ${report.threshold.hu} HU. Exp/insp mean lung density ratio = mean expiratory lung HU ÷ mean inspiratory lung HU (divided as HU). ` +
+        `No registration; values are compared per region. Phases are assigned by the reader. No judgment of normal or abnormal is made. Values depend on breath-hold depth, kernel and slice thickness. ` +
+        `On public data (18 breath-hold pairs, one vendor, sharp kernel, 2 mm slices; not a standard protocol) the percent was 10–50 % (median 23 %) and the ratio 0.84–1.00 (median 0.92).`),
+        undefined, "ld-pair-method"));
+    };
+    void refresh().catch((e) => say(String(e instanceof Error ? e.message : e), true));
+    const phase = select("ld-phase", [["", t("指定なし", "not assigned")], ["inspiration", t("吸気", "inspiration")], ["expiration", t("呼気", "expiration")]], s.phase ?? "", (v) => {
+      session.setPhase((v || null) as Phase | null);
+      render();
+    });
+    const expOp = select("ld-exp-operator", [["<", t("未満 (<)", "below (<)")], ["<=", t("以下 (≤)", "at or below (≤)")]], s.expOperator, (v) => {
+      s.expOperator = v as "<" | "<=";
+      render();
+    });
+    return [
+      row(el("span", { textContent: t("このシリーズの呼吸の相", "Respiratory phase of this series") }), phase,
+        ...(s.phase === "expiration" ? [el("span", { textContent: t(`　呼気のしきい値 ${EXP_THRESHOLD_HU} HU`, `  Expiratory threshold ${EXP_THRESHOLD_HU} HU`) }), expOp] : []), saveRecordButton()),
+      note(t("吸気か呼気かは、画像の属性からは決めません。ここで選びます。", "The phase is not taken from image attributes; choose it here.")),
+      holder,
+    ];
   }
 
   // ---- 右: 出力 ---------------------------------------------------------------
@@ -1097,6 +1193,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       chip(`② ${t("指標", "Indices")}: ${s.density ? t("計算済み", "computed") : t("まだ", "not yet")}`, s.density ? "ok" : "none"),
       chip(`③ ${t("目視確認", "Visual check")}: ${s.confirmed ? t("済み", "done") : t("まだ", "not yet")}`, s.confirmed ? "ok" : "warn"),
       chip(`${t("しきい値", "Threshold")} ${thresholdText(s.threshold)}`, "none"),
+      ...(s.phase ? [chip(`${t("呼吸の相", "Phase")}: ${s.phase === "inspiration" ? t("吸気", "inspiration") : t("呼気", "expiration")}`, "none")] : []),
     );
     banner.replaceChildren(...(s.conditionsRead ? warnings(s.conditions) : []).map((w) => note(`⚠ ${warningText(t, w)}`, COLORS.warn)));
   }
@@ -1106,7 +1203,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     afterRender = [];
     renderHeader();
     left.replaceChildren(conditionsPanel(), settingsPanel());
-    const names: [Tab, string][] = [["lungs", t("① 抽出", "1 Segmentation")], ["results", t("② 結果", "2 Results")], ["compare", t("③ 前回比較", "3 Compare")]];
+    const names: [Tab, string][] = [["lungs", t("① 抽出", "1 Segmentation")], ["results", t("② 結果", "2 Results")], ["compare", t("③ 前回比較", "3 Compare")], ["pair", t("④ 吸気・呼気", "4 Insp–Exp")]];
     const tabs = el("div", { style: `display:flex;gap:4px;border-bottom:1px solid ${COLORS.line}` }, ...names.map(([id, label]) => {
       const b = button(label, `ld-tab-${id}`, () => {
         tab = id;
@@ -1115,7 +1212,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       b.style.borderBottom = tab === id ? `2px solid ${COLORS.accent}` : "";
       return b;
     }));
-    const content = { lungs: lungsTab, results: resultsTab, compare: compareTab }[tab];
+    const content = { lungs: lungsTab, results: resultsTab, compare: compareTab, pair: pairTab }[tab];
     center.replaceChildren(tabs, ...content());
     right.replaceChildren(outputPanel());
     repaint();
@@ -1143,6 +1240,7 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
     patient = "error";
     renderHeader();
   });
+  void session.restorePhase().then(render).catch(() => say(t("保存した記録を読めませんでした。", "Could not read saved records."), true));
   void session.loadConditions().then(render).catch(() => say(t("撮影条件を読めませんでした。", "Could not read acquisition settings."), true));
   // AI オーケストレータが使えるなら、それを既定の方式にする（使えないときは従来の既定のまま。黙って切り替えない＝実行時の失敗は理由を出す）
   void session.orchestratorAvailable().then((ok) => {
