@@ -446,14 +446,6 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       hu.value = String(threshold.hu);
     };
     const op = select("ld-operator", [["<", t("未満 (<)", "below (<)")], ["<=", t("以下 (≤)", "at or below (≤)")]], threshold.operator, (v) => (threshold.operator = v as "<" | "<="));
-    const phase = select("ld-phase", [["", t("指定なし", "not assigned")], ["inspiration", t("吸気", "inspiration")], ["expiration", t("呼気", "expiration")]], s.phase ?? "", (v) => {
-      session.setPhase((v || null) as Phase | null);
-      render();
-    });
-    const expOp = select("ld-exp-operator", [["<", t("未満 (<)", "below (<)")], ["<=", t("以下 (≤)", "at or below (≤)")]], s.expOperator, (v) => {
-      s.expOperator = v as "<" | "<=";
-      render();
-    });
     const again = button(t("再計算", "Recompute"), "ld-recompute", () => void recompute());
     again.disabled = working || !s.labels;
     const alphaInput = input({ type: "range", testid: "ld-alpha", min: "0", max: "100", value: String(Math.round(alpha * 100)), style: "flex:1;padding:0" });
@@ -488,11 +480,6 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       bold(t("低吸収域", "Low-attenuation area")),
       row(t("しきい値", "Threshold"), hu, "HU", op, again),
       note(t("既定は −950 HU（未満）。結果とレポートに、使ったしきい値を必ず記録します。", "Default: below -950 HU. The threshold used is always recorded.")),
-      bold(t("呼吸の相（吸気・呼気の組）", "Respiratory phase (inspiration–expiration pair)")),
-      row(t("このシリーズ", "This series"), phase),
-      row(t("呼気のしきい値", "Expiratory threshold"), `${EXP_THRESHOLD_HU} HU`, expOp),
-      note(t("吸気か呼気かは、画像の属性からは決めません。ここで選びます。選んで記録すると、「④ 吸気・呼気」に反対の相の記録との組の指標が出ます。",
-        "The phase is not taken from image attributes; choose it here. After saving, tab 4 shows the pair indices with a record of the opposite phase.")),
       bold("Gas Fraction"),
       note(t(
         "肺の中のボクセルごとに CT 値 ÷ (−1000)（単位なし）。0 未満・1 超も丸めません。領域の値はその平均で、平均 HU ÷ (−1000) と同じです。",
@@ -1053,8 +1040,8 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       }
       if (!current.phase) {
         holder.append(note(t(
-          "このシリーズの呼吸の相が「指定なし」です。手順: 1. 左の「設定」の「呼吸の相」で、吸気か呼気を選ぶ　→　2. 下の「今回の数値を記録する」で記録する　→　3. 反対の相のシリーズを開き、同じように相を選んで解析する。吸気と呼気がそろうと、ここに組の指標が出ます。",
-          "The respiratory phase of this series is not assigned. Steps: 1. choose inspiration or expiration under Settings; 2. save this result below; 3. open the series of the opposite phase, choose its phase and analyze it. The pair indices appear here once both exist."),
+          "このシリーズの呼吸の相が「指定なし」です。手順: 1. 上の欄で、吸気か呼気を選ぶ　→　2. 上の「今回の数値を記録する」で記録する　→　3. 反対の相のシリーズを開き、同じように相を選んで解析する。吸気と呼気がそろうと、ここに組の指標が出ます。",
+          "The respiratory phase of this series is not assigned. Steps: 1. choose inspiration or expiration above; 2. save this result with the button above; 3. open the series of the opposite phase, choose its phase and analyze it. The pair indices appear here once both exist."),
           undefined, "ld-pair-no-phase"));
         return;
       }
@@ -1062,8 +1049,8 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
       holder.append(note(t(`このシリーズ: ${phaseName(current.phase)}（利用者の指定）`, `This series: ${phaseName(current.phase)} (assigned by the reader)`), COLORS.text, "ld-pair-phase"));
       if (!candidates.length) {
         holder.append(note(t(
-          `${other}の記録がまだありません。このシリーズを下の「今回の数値を記録する」で記録してから、${other}のシリーズを開き、相を「${other}」にして解析すると、組の指標が出ます。片方だけでは値を出しません。`,
-          `There is no saved ${other} record yet. Save this result below, then open the ${other} series, assign its phase and analyze it. No value is shown from one phase alone.`),
+          `${other}の記録がまだありません。このシリーズを上の「今回の数値を記録する」で記録してから、${other}のシリーズを開き、相を「${other}」にして解析すると、組の指標が出ます。片方だけでは値を出しません。`,
+          `There is no saved ${other} record yet. Save this result with the button above, then open the ${other} series, assign its phase and analyze it. No value is shown from one phase alone.`),
           undefined, "ld-pair-no-partner"));
         return;
       }
@@ -1091,9 +1078,11 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
         return;
       }
       const op = report.threshold.operator === "<" ? t("未満", "below") : t("以下", "at or below");
-      holder.append(table("ld-pair-table", [t("領域", "Region"), t("吸気 肺容積 mL", "Insp volume mL"), t("吸気 平均 CT 値 HU", "Insp mean HU"), t("呼気 肺容積 mL", "Exp volume mL"), t("呼気 平均 CT 値 HU", "Exp mean HU"),
+      const pairTable = table("ld-pair-table", [t("領域", "Region"), t("吸気 肺容積 mL", "Insp volume mL"), t("吸気 平均 CT 値 HU", "Insp mean HU"), t("呼気 肺容積 mL", "Exp volume mL"), t("呼気 平均 CT 値 HU", "Exp mean HU"),
         t(`呼気の ${report.threshold.hu} HU ${op} %`, `Exp % ${op} ${report.threshold.hu} HU`), t("呼気/吸気 平均肺密度比", "Exp/insp mean lung density ratio")],
-        report.regions.map((x) => [t(REGION_NAMES[x.id]!.ja, REGION_NAMES[x.id]!.en), fmt(x.inspVolumeMl, 0), fmt(x.inspMeanHu, 1), fmt(x.expVolumeMl, 0), fmt(x.expMeanHu, 1), fmt(x.expLowPercent, 1), fmt(x.meanRatio, 3)])));
+        report.regions.map((x) => [t(REGION_NAMES[x.id]!.ja, REGION_NAMES[x.id]!.en), fmt(x.inspVolumeMl, 0), fmt(x.inspMeanHu, 1), fmt(x.expVolumeMl, 0), fmt(x.expMeanHu, 1), fmt(x.expLowPercent, 1), fmt(x.meanRatio, 3)]));
+      pairTable.querySelectorAll<HTMLElement>("tr > :first-child").forEach((c) => (c.style.whiteSpace = "nowrap"));
+      holder.append(pairTable);
       if (report.expVolumeNotSmaller) {
         holder.append(note(t("⚠ 呼気の肺容積が吸気以上です。吸気・呼気の指定が逆になっていないか、息が吐けているか、肺が撮影範囲に入っているかを確かめてください（自動では入れ替えません）。",
           "⚠ The expiratory lung volume is not smaller than the inspiratory one. Check the phase assignment, the expiratory effort and the scan range (phases are not swapped automatically)."), COLORS.warn, "ld-pair-volume-warning"));
@@ -1111,7 +1100,20 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
         undefined, "ld-pair-method"));
     };
     void refresh().catch((e) => say(String(e instanceof Error ? e.message : e), true));
-    return [row(saveRecordButton()), holder];
+    const phase = select("ld-phase", [["", t("指定なし", "not assigned")], ["inspiration", t("吸気", "inspiration")], ["expiration", t("呼気", "expiration")]], s.phase ?? "", (v) => {
+      session.setPhase((v || null) as Phase | null);
+      render();
+    });
+    const expOp = select("ld-exp-operator", [["<", t("未満 (<)", "below (<)")], ["<=", t("以下 (≤)", "at or below (≤)")]], s.expOperator, (v) => {
+      s.expOperator = v as "<" | "<=";
+      render();
+    });
+    return [
+      row(el("span", { textContent: t("このシリーズの呼吸の相", "Respiratory phase of this series") }), phase,
+        ...(s.phase === "expiration" ? [el("span", { textContent: t(`　呼気のしきい値 ${EXP_THRESHOLD_HU} HU`, `  Expiratory threshold ${EXP_THRESHOLD_HU} HU`) }), expOp] : []), saveRecordButton()),
+      note(t("吸気か呼気かは、画像の属性からは決めません。ここで選びます。", "The phase is not taken from image attributes; choose it here.")),
+      holder,
+    ];
   }
 
   // ---- 右: 出力 ---------------------------------------------------------------

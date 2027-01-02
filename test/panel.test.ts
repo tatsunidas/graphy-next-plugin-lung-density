@@ -930,6 +930,7 @@ describe("吸気・呼気の組", () => {
     expect(saved.phase).toBe("inspiration");
     expect(saved.expOperator).toBe("<");
     expect(saved.regions[0]!.meanHu).toBeTypeOf("number");
+    expect($("ld-exp-operator")).toBeNull(); // 「未満・以下」は呼気のシリーズでだけ出す
     await vi.waitFor(() => expect($("ld-pair-no-partner")).not.toBeNull()); // 自分の記録は相手にならない
     click("ld-out-csv");
     await done();
@@ -948,8 +949,8 @@ describe("吸気・呼気の組", () => {
     const otherDay = partner(t0, { seriesUid: "9.2", phase: "expiration", expOperator: "<", studyDate: "20250101" }, 0.5, 100, 30);
     const f = fakeHost({ store: JSON.stringify({ records: [exp, otherDay] }) });
     await analyze(f);
-    choose("ld-phase", "inspiration");
     await openPair();
+    choose("ld-phase", "inspiration");
     await vi.waitFor(() => expect($("ld-pair-table")).not.toBeNull());
     expect($<HTMLSelectElement>("ld-partner")!.value).toBe("9.1"); // 検査日が同じ方
     const rows = pairRows();
@@ -1004,8 +1005,8 @@ describe("吸気・呼気の組", () => {
     const insp = partner(t0, { seriesUid: "9.1", phase: "inspiration", expOperator: "<" }, 0.8, -60, 0);
     const f = fakeHost({ store: JSON.stringify({ records: [insp] }) });
     await analyze(f);
-    choose("ld-phase", "expiration");
     await openPair();
+    choose("ld-phase", "expiration");
     await vi.waitFor(() => expect($("ld-pair-table")).not.toBeNull());
     expect(pairRows()[0]![5]).toBe("呼気の -856 HU 未満 %");
     expect($("ld-pair-volume-warning")!.textContent).toContain("呼気の肺容積が吸気以上");
@@ -1028,8 +1029,8 @@ describe("吸気・呼気の組", () => {
     const old = { ...t0, seriesUid: "9.2", phase: "expiration", regions: t0.regions.map(({ meanHu: _m, expLowPercent: _e, ...x }) => x) } as SavedRecord;
     const f = fakeHost({ store: JSON.stringify({ records: [sharp, old] }) });
     await analyze(f);
-    choose("ld-phase", "inspiration");
     await openPair();
+    choose("ld-phase", "inspiration");
     // 組にできる記録が無いので、自動では選ばない
     await vi.waitFor(() => expect($("ld-pair-not-chosen")).not.toBeNull());
     expect($<HTMLSelectElement>("ld-partner")!.value).toBe("");
@@ -1052,8 +1053,8 @@ describe("吸気・呼気の組", () => {
     const b = partner(t0, { seriesUid: "9.4", phase: "expiration", expOperator: "<" }, 0.7, 70, 25);
     const g = fakeHost({ store: JSON.stringify({ records: [a, b] }) });
     await analyze(g);
-    choose("ld-phase", "inspiration");
     await openPair();
+    choose("ld-phase", "inspiration");
     await vi.waitFor(() => expect($("ld-pair-not-chosen")).not.toBeNull());
     expect($("ld-pair-table")).toBeNull();
     expect(await aiTools.get_respiratory_pair!({}, g.host)).toMatchObject({ ok: false, reason: "partner-not-chosen", candidateRecords: 2, pairableRecords: 2 });
@@ -1068,10 +1069,13 @@ describe("吸気・呼気の組", () => {
     const f = fakeHost({ store: JSON.stringify({ records: [own, exp] }) });
     document.body.innerHTML = "";
     activate(f.host);
+    click("ld-tab-pair");
     await vi.waitFor(() => expect($<HTMLSelectElement>("ld-phase")!.value).toBe("expiration"));
     expect($<HTMLSelectElement>("ld-exp-operator")!.value).toBe("<=");
+    expect($("ld-pair-not-measured")).not.toBeNull(); // 解析の前でも相の欄は出る
     // 相を吸気に変えて解析すると、呼気の古い記録は経時比較の基準に選ばれない
     choose("ld-phase", "inspiration");
+    click("ld-tab-lungs");
     $<HTMLInputElement>("ld-mode-classic")!.click();
     click("ld-run");
     await done();
