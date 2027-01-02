@@ -5,7 +5,12 @@
 import type { PluginHost, Viewer2DPluginHost } from "../../graphy-plugin";
 import { warnings } from "../core/conditions";
 import { DEFAULT_THRESHOLD, HIST_MIN, type DensityResult, type Threshold } from "../core/indices";
+import { changeGuide, comparable, daysBetween, GUIDE, GUIDE_CITATION, VOLUME_ADJUST_METHOD, volumeAdjust } from "../core/longitudinal";
+import { mismatches, type SavedRecord } from "../core/report";
 import { Refusal, sessionFor, type Session } from "../host/session";
+
+/** 経時比較で返す記録の数の上限（結果を 4 KB に収める。新しい方から）。 */
+const HISTORY_MAX = 12;
 
 function open(host: PluginHost): Session {
   const h = host as Viewer2DPluginHost;
@@ -84,6 +89,40 @@ export const aiTools: Record<string, (args: Record<string, unknown>, host: Plugi
       const session = open(host);
       if (!session.s.density) return { ok: false, reason: "not-measured" };
       return summary(session, session.s.density, true);
+    }),
+
+  // 保存した記録と今回の値の経時比較。検査日は返さず、基準の時点からの日数を返す
+  get_history: (_args, host) =>
+    guarded(async () => {
+      const session = open(host);
+      const { records, current, baseline } = await session.history();
+      const others = records.filter((r) => r.seriesUid !== session.target.seriesUid);
+      const all = [...others.map((r) => ({ r, isCurrent: false })), ...(current ? [{ r: current, isCurrent: true }] : [])];
+      const shown = all.slice(-HISTORY_MAX);
+      const of = (r: SavedRecord, key: "laaPercent" | "perc15" | "volumeMl") => r.regions.find((x) => x.id === "all")?.[key];
+      const num = (v: number | null | undefined, d: number) => (typeof v === "number" && Number.isFinite(v) ? round(v, d) : null);
+      const g = current && baseline ? changeGuide(baseline, current) : null;
+      return {
+        ok: true,
+        researchUseOnly: true,
+        records: all.length,
+        returned: shown.length,
+        hasBaseline: !!baseline,
+        method: VOLUME_ADJUST_METHOD,
+        note: "perc15VolumeAdjustedHU = (Perc15 + 1000) x (lung volume / baseline lung volume) - 1000, assuming constant lung mass; null when settings differ from the baseline or the record lacks lung volume. No judgment of progression is made.",
+        columns: ["daysFromBaseline", "isBaseline", "isCurrent", "threshold", "laaPercent", "perc15HU", "volumeMl", "perc15VolumeAdjustedHU", "differsFromBaseline"],
+        rows: shown.map(({ r, isCurrent }) => [
+          baseline ? daysBetween(baseline.studyDate, r.studyDate) : null, r === baseline, isCurrent, `${r.threshold.operator} ${r.threshold.hu} HU`,
+          num(of(r, "laaPercent"), 2), num(of(r, "perc15"), 0), num(of(r, "volumeMl"), 0),
+          baseline && comparable(baseline, r) ? num(volumeAdjust(r, baseline)?.perc15Hu, 1) : null,
+          baseline ? mismatches(baseline, r).join(", ") : "",
+        ]),
+        // 今回 − 基準（条件が同じときだけ）。目安は文書の主張値で、文書自身がまだ実証されていないと書いている
+        currentMinusBaseline: g
+          ? { perc15RawHU: g.perc15RawDiffHu, perc15VolumeAdjustedHU: round(g.perc15AdjustedDiffHu, 1), laaPercentPoints: num(g.laaDiffPoints, 2), volumeRatio: round(g.volumeRatio, 3) }
+          : null,
+        guide: { source: `${GUIDE_CITATION}; claims not yet demonstrated`, perc15RawHU: GUIDE.perc15RawHu, perc15VolumeAdjustedHU: GUIDE.perc15AdjustedHu, laaPercentPointsAtMinus950HU: GUIDE.laaPercentPoints },
+      };
     }),
 
   get_histogram: (_args, host) =>

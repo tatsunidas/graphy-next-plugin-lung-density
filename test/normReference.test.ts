@@ -142,3 +142,44 @@ describe("出力（正規化していないときは今までと同じ。した�
     expect(mismatches(a, b)).toEqual(mismatches(a, a)); // 原値の比較の前提は変えない
   });
 });
+
+describe("出力（容量補正。基準の記録が無ければ今までと同じ）", () => {
+  const followup = {
+    method: "volume-adjust-baseline-v1",
+    baseline: { studyDate: "20250601", volumeMl: 4000.3, perc15: -920 },
+    daysFromBaseline: 548,
+    regions: [{ id: "all", densityGl: 73.75, perc15Hu: -926.25 }, { id: "right", densityGl: 80, perc15Hu: -920 }],
+    comparable: true,
+  };
+  const withFollowup: Report = { ...report, followup };
+
+  it("CSV・SR・印刷用のレポート: 書き出して読み戻す（日本語が読める）。記録の形は変わらない", () => {
+    const lines = new TextDecoder().decode(new TextEncoder().encode(toCsv(withFollowup))).replace(/^\uFEFF/, "").split("\r\n");
+    const head = lines[0]!.split(",");
+    expect(head.slice(9)).toEqual(["perc15_HU_volume_adjusted"]);
+    expect(lines[1]!.split(",")[9]).toBe("-926.3");
+    expect(lines[1]!.split(",")[head.indexOf("perc15_HU")]).toBe("-941"); // 原値はそのまま
+    const note = lines.find((l) => l.startsWith("# volume_adjustment:"))!;
+    expect(note).toContain("volume-adjust-baseline-v1");
+    expect(note).toContain("baseline: 548 days before this study, lung volume 4000 mL, Perc15 -920 HU");
+    expect(lines.join("\n")).not.toContain("20250601"); // CSV に検査日は書かない
+    expect(srFindings(withFollowup).find((x) => x.label === "Volume adjustment")!.text).toContain("study date 20250601");
+    expect(note).toContain("same acquisition and analysis settings");
+    expect(toCsv({ ...report, followup: { ...followup, comparable: false } })).toContain("not comparable as change over time");
+    const strip = (csv: string) => csv.split("\r\n").filter((l) => !l.startsWith("# volume_adjustment")).map((l) => (l.startsWith("#") || !l ? l : l.split(",").slice(0, 9).join(","))).join("\r\n");
+    expect(strip(toCsv(withFollowup))).toBe(toCsv(report));
+
+    expect(JSON.stringify(srFindings(report))).not.toContain("Volume adjustment");
+    expect(srFindings(withFollowup).find((x) => x.label === "Volume adjustment")!.text).toContain("both lungs: volume-adjusted Perc15 -926.3 HU; right lung: volume-adjusted Perc15 -920.0 HU");
+
+    const doc = { report, patient: parsePatient([]), flags: [], findings: "", author: "", createdAt: "2027-01-02" };
+    const text = (html: string) => new DOMParser().parseFromString(html, "text/html").body.textContent!;
+    expect(text(reportHtml(translator("ja"), doc))).not.toContain("容量補正");
+    const body = text(reportHtml(translator("ja"), { ...doc, report: withFollowup }));
+    expect(body).toContain("容量補正（基準の時点の肺容積へ換算）");
+    expect(body).toContain("全肺: Perc15 -926.3 HU");
+    expect(text(reportHtml(translator("en"), { ...doc, report: withFollowup }))).toContain("Volume adjustment (to the baseline lung volume)");
+
+    expect(toRecord(withFollowup, "20270101", "1.2", "now")).toEqual(toRecord(report, "20270101", "1.2", "now"));
+  });
+});

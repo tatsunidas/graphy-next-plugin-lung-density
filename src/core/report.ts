@@ -27,8 +27,22 @@ export interface NormReport {
   regions: Pick<RegionStats, "id" | "laaPercent" | "perc15">[];
 }
 
+/** 経時比較の容量補正（基準の時点の肺容積へ換算した Perc15）。基準の記録があるときだけ。原値は置き換えない。 */
+export interface FollowupReport {
+  method: string;
+  baseline: { studyDate: string | null; volumeMl: number; perc15: number };
+  /** 基準の検査日から今回の検査日までの日数（どちらかの日付が無ければ null）。CSV には検査日を書かず、これを書く。 */
+  daysFromBaseline: number | null;
+  /** 全肺・右肺・左肺（計算できた領域だけ）。 */
+  regions: { id: string; densityGl: number; perc15Hu: number }[];
+  /** 基準と条件が同じか。違えば、値は換算しただけで、差を経時変化として読めない。 */
+  comparable: boolean;
+}
+
 export interface Report {
   density: DensityResult;
+  /** 基準の記録が無ければ無い。 */
+  followup?: FollowupReport;
   /** 正規化していなければ無い。 */
   normalized?: NormReport;
   provenance: Provenance;
@@ -81,14 +95,24 @@ export function normText(n: NormReport): string {
     `iterations=${n.iterations}; band decomposition after ${NORM_CITATION} (its reference values are not used); reference values only, original values are reported alongside`;
 }
 
+/** 容量補正の方法の説明（英語。CSV と SR に書く）。 */
+export function followupText(u: FollowupReport, withDate = true): string {
+  const when = withDate ? `study date ${u.baseline.studyDate ?? "unknown"}` : u.daysFromBaseline === null ? "interval unknown" : `${u.daysFromBaseline} days before this study`;
+  return `${u.method}; density (Perc15 + 1000 g/L) x (lung volume / baseline lung volume), assuming constant lung mass; ` +
+    `baseline: ${when}, lung volume ${u.baseline.volumeMl.toFixed(0)} mL, Perc15 ${u.baseline.perc15} HU; ` +
+    `${u.comparable ? "same acquisition and analysis settings as the baseline" : "settings differ from the baseline: not comparable as change over time"}; original values are reported alongside`;
+}
+
 export function toCsv(r: Report): string {
   const n = r.normalized;
+  const u = r.followup;
   const byId = new Map(n?.regions.map((x) => [x.id, x]));
-  const lines = [["region", "voxels", "volume_mL", "laa_volume_mL", "laa_percent", "perc15_HU", "perc1_HU", "mean_HU", "gas_fraction", ...(n ? ["laa_percent_kernel_normalized", "perc15_HU_kernel_normalized"] : [])].join(",")];
+  const adjusted = new Map(u?.regions.map((x) => [x.id, x]));
+  const lines = [["region", "voxels", "volume_mL", "laa_volume_mL", "laa_percent", "perc15_HU", "perc1_HU", "mean_HU", "gas_fraction", ...(n ? ["laa_percent_kernel_normalized", "perc15_HU_kernel_normalized"] : []), ...(u ? ["perc15_HU_volume_adjusted"] : [])].join(",")];
   for (const x of r.density.regions) {
     const nx = byId.get(x.id);
     lines.push([q(REGION_NAMES[x.id]?.en ?? x.id), x.voxels, f(x.volumeMl, 1), f(x.laaVolumeMl, 1), f(x.laaPercent), x.perc15, x.perc1, f(x.meanHu, 1), f(x.gasFraction, 4),
-      ...(n ? [f(nx?.laaPercent), nx ? String(nx.perc15) : ""] : [])].join(","));
+      ...(n ? [f(nx?.laaPercent), nx ? String(nx.perc15) : ""] : []), ...(u ? [f(adjusted.get(x.id)?.perc15Hu, 1)] : [])].join(","));
   }
   const p = r.provenance;
   lines.push(
@@ -104,6 +128,8 @@ export function toCsv(r: Report): string {
     `# warnings: ${r.warnings.join(" ") || "none"}`,
     `# trachea_air_HU: ${r.tracheaAir ? `${f(r.tracheaAir.meanHu, 1)} (SD ${f(r.tracheaAir.sdHu, 1)}, n=${r.tracheaAir.voxels})` : "not measured"}`,
     ...(n ? [`# kernel_normalization: ${normText(n)}`] : []),
+    // CSV には検査日を書かない（患者の情報を入れない決まり）。基準は今回の検査からの日数で示す
+    ...(u ? [`# volume_adjustment: ${followupText(u, false)}`] : []),
     `# plugin: vis-lung-density ${p.pluginVersion}`,
   );
   return "﻿" + lines.join("\r\n") + "\r\n";
@@ -142,6 +168,12 @@ export function srFindings(r: Report, reader = ""): { label: string; text: strin
           label: "Kernel normalization",
           text: `${normText(r.normalized)}. ` + r.normalized.regions.filter((x) => ["all", "right", "left"].includes(x.id))
             .map((x) => `${REGION_NAMES[x.id]!.en}: LAA% ${x.laaPercent.toFixed(2)}, Perc15 ${x.perc15} HU`).join("; "),
+        }]
+      : []),
+    ...(r.followup
+      ? [{
+          label: "Volume adjustment",
+          text: `${followupText(r.followup)}. ` + r.followup.regions.map((x) => `${REGION_NAMES[x.id]!.en}: volume-adjusted Perc15 ${x.perc15Hu.toFixed(1)} HU`).join("; "),
         }]
       : []),
     { label: "Note", text: `vis-lung-density ${p.pluginVersion}. Research use only; not for diagnosis.` },

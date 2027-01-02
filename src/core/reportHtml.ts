@@ -5,7 +5,7 @@
 import { flagText, type Tr, warningText } from "../ui/text";
 import { type PatientInfo, sexLabel } from "./patient";
 import { REFERENCES, REFERENCE_THRESHOLD_HU, position } from "./references";
-import { normText, REGION_NAMES, type Report, thresholdText } from "./report";
+import { followupText, normText, REGION_NAMES, type Report, thresholdText } from "./report";
 import { GAS_STOPS } from "./render";
 import type { Plane } from "./planes";
 
@@ -194,6 +194,10 @@ ${pairs([
     [t("パーセンタイル", "Percentile"), t("整数の CT 値に対する最近順位法", "nearest rank on integer HU")],
     ["Gas Fraction", t("肺のボクセルの CT 値 ÷ (−1000) の平均（単位なし）", "mean of voxel HU ÷ (−1000) over the lung (unitless)")],
     ...(n ? ([[t("再構成関数の正規化", "Kernel normalization"), normText(n)]] as [string, string][]) : []),
+    ...(r.followup
+      ? ([[t("容量補正（基準の時点の肺容積へ換算）", "Volume adjustment (to the baseline lung volume)"),
+          `${r.followup.regions.map((x) => `${t(REGION_NAMES[x.id]!.ja, REGION_NAMES[x.id]!.en)}: Perc15 ${x.perc15Hu.toFixed(1)} HU`).join(" / ")} — ${followupText(r.followup)}`]] as [string, string][])
+      : []),
     [t("ボクセル", "Voxel"), `${prov.voxelMm.map((v) => v.toFixed(3)).join(" × ")} mm`],
     [t("気管内の空気", "Tracheal air"), r.tracheaAir ? `${num(r.tracheaAir.meanHu)} HU（SD ${num(r.tracheaAir.sdHu)}）` : t("測定していない", "not measured")],
     [t("プラグイン", "Plugin"), `vis-lung-density ${prov.pluginVersion}`],

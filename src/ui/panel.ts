@@ -9,7 +9,8 @@ import { renderVr3d, VIEW_PRESETS, type View3d } from "../core/volume3d";
 import { withMiddleBottom, withMiddleTop, zoneSliceRanges } from "../core/zones";
 import { NORM_CITATION } from "../core/kernelNorm";
 import { defaultName, MAX_REFERENCES, NAME_MAX, type NormMismatch, type NormReference, registerCautions } from "../core/normReference";
-import { mismatches, REGION_NAMES, sameNormalization, thresholdText } from "../core/report";
+import { changeGuide, comparable, GUIDE_CITATION, volumeAdjust } from "../core/longitudinal";
+import { mismatches, REGION_NAMES, sameNormalization, type SavedRecord, thresholdText } from "../core/report";
 import { type EnvProblem, guessRole, PLUGIN_VERSION, Refusal, sessionFor } from "../host/session";
 import { button, COLORS, el, input, note, row, select, table } from "./dom";
 import { drawHistogram, HIST_COLORS, type HistId } from "./histogram";
@@ -931,27 +932,82 @@ export function openPanel(host: Viewer2DPluginHost, target: ViewerTarget, win: P
 
   function compareTab(): Node[] {
     const holder = el("div", { testid: "ld-compare", style: "display:flex;flex-direction:column;gap:8px" });
+    const dateText = (r: SavedRecord) => (r.studyDate ? dicomDate(r.studyDate) || r.studyDate : t("日付不明", "no date"));
+    const signed = (v: number, d: number) => `${v > 0 ? "+" : ""}${fmt(v, d)}`;
     const refresh = async () => {
-      const records = await session.previousRecords();
-      const current = s.density ? await session.currentRecord() : null;
-      const value = (r: (typeof records)[number], id: string, key: "laaPercent" | "perc15" | "volumeMl", d: number) => fmt(r.regions.find((x) => x.id === id)?.[key], d);
-      const list = [...records].sort((a, b) => String(a.studyDate ?? "").localeCompare(String(b.studyDate ?? "")));
+      const { records, current, baseline } = await session.history();
+      const value = (r: SavedRecord, id: string, key: "laaPercent" | "perc15" | "volumeMl", d: number) => fmt(r.regions.find((x) => x.id === id)?.[key], d);
       // 正規化後の列は、今回が正規化されているときだけ。各行は、今回と同じ方法・同じ基準の値のときだけ値を出す
       const norm = current?.normalized;
-      const normCell = (r: (typeof records)[number]) => (sameNormalization(r.normalized, norm) ? fmt(r.normalized!.regions.find((x) => x.id === "all")?.laaPercent, 1) : "—");
-      const line = (r: (typeof records)[number], label: string) => [label, thresholdText(r.threshold), value(r, "all", "laaPercent", 1), value(r, "right", "laaPercent", 1), value(r, "left", "laaPercent", 1), value(r, "all", "perc15", 0), value(r, "all", "volumeMl", 0), ...(norm ? [normCell(r)] : [])];
-      const rows = list.map((r) => line(r, r.studyDate ?? t("日付不明", "no date")));
+      const normCell = (r: SavedRecord) => (sameNormalization(r.normalized, norm) ? fmt(r.normalized!.regions.find((x) => x.id === "all")?.laaPercent, 1) : "—");
+      // 容量補正後の値は、基準と条件が同じ記録にだけ出す
+      const adjustedCell = (r: SavedRecord) => (baseline && comparable(baseline, r) ? fmt(volumeAdjust(r, baseline)?.perc15Hu, 1) : "—");
+      const line = (r: SavedRecord, label: string) => [
+        r === baseline ? `${label} ${t("［基準］", "[baseline]")}` : label, thresholdText(r.threshold), value(r, "all", "laaPercent", 1), value(r, "right", "laaPercent", 1), value(r, "left", "laaPercent", 1),
+        value(r, "all", "perc15", 0), value(r, "all", "volumeMl", 0), ...(baseline ? [adjustedCell(r)] : []), ...(norm ? [normCell(r)] : []),
+      ];
+      // 表は保存した記録を全部並べる。基準の候補と差の相手は、今回の系列の古い記録を除く
+      const others = records.filter((x) => x.seriesUid !== target.seriesUid);
+      const rows = records.map((r) => line(r, dateText(r)));
       if (current) rows.push(line(current, t("今回（未保存を含む）", "current")));
       holder.replaceChildren();
-      if (!records.length) holder.append(note(t("この患者の保存した記録はまだありません。", "No saved records for this patient.")));
-      if (rows.length) holder.append(table("ld-history", [t("検査日", "Study date"), t("しきい値", "Threshold"), t("全肺 LAA%", "LAA% all"), t("右", "R"), t("左", "L"), "Perc15", t("肺容積 mL", "Volume mL"), ...(norm ? [t("全肺 LAA% 正規化後", "LAA% all, normalized")] : [])], rows));
-      if (norm) holder.append(note(t(`「正規化後」の列は、今回と同じ基準（${norm.reference.name} の値）で正規化した記録だけに値を出します。`, `The “normalized” column shows a value only for records normalized with the same reference values as the current one (${norm.reference.name}).`), COLORS.muted, "ld-history-norm-note"));
-      if (current) {
-        for (const r of list.filter((x) => x.seriesUid !== target.seriesUid)) {
-          const m = mismatches(r, current);
-          if (m.length) holder.append(note(`${r.studyDate ?? "?"}: ${t("条件が違うため、差を経時変化として読めません", "Not comparable")} — ${m.join(", ")}`, COLORS.warn));
+      if (!records.length) {
+        holder.append(note(t("この患者の保存した記録はまだありません。下の「今回の数値を記録する」で記録すると、次の検査から、ここに前回の値と容量補正後の値が並びます。",
+          "No saved records for this patient. Save this result below; from the next study on, earlier values and volume-adjusted values are listed here."), undefined, "ld-history-empty"));
+      }
+      if (rows.length) {
+        holder.append(table("ld-history", [t("検査日", "Study date"), t("しきい値", "Threshold"), t("全肺 LAA%", "LAA% all"), t("右", "R"), t("左", "L"), "Perc15", t("肺容積 mL", "Volume mL"),
+          ...(baseline ? [t("Perc15 容量補正後", "Perc15, volume-adjusted")] : []), ...(norm ? [t("全肺 LAA% 正規化後", "LAA% all, normalized")] : [])], rows));
+      }
+      if (norm) holder.append(note(t(`「正規化後」の列は、今回と同じ基準（${norm.reference.name} の値）で正規化した記録だけに値を出します。`, `The “normalized” column shows a value only for records normalized with the same reference values as the current one (${norm.reference.name}).`), undefined, "ld-history-norm-note"));
+
+      // 基準の時点を選ぶ
+      const candidates = others.filter((r) => volumeAdjust(r, r) !== null);
+      if (candidates.length) {
+        const picker = select("ld-baseline", [...(baseline ? [] : [["", t("— 選んでいません —", "— none —")] as [string, string]]), ...candidates.map((r): [string, string] => [r.seriesUid, `${dateText(r)} — ${t("肺容積", "volume")} ${value(r, "all", "volumeMl", 0)} mL`])], baseline?.seriesUid ?? "", (v) => {
+          s.baselineUid = v || null;
+          render();
+        });
+        holder.append(row(el("span", { textContent: t("基準の時点", "Baseline") }), picker));
+      }
+      if (current && !baseline) {
+        holder.append(note(candidates.length
+          ? t("今回と条件が同じ記録が無いので、基準を自動では選んでいません。上の欄で基準を選ぶと換算した値を出しますが、条件が違う記録との差は経時変化として読めません。",
+              "No saved record has the same settings as the current result, so no baseline was chosen automatically. Pick one above to see converted values; differences across different settings cannot be read as change over time.")
+          : t("比べる相手の記録がありません。別の検査の系列で解析して記録すると、容量補正後の値と差を出します。", "There is no other record to compare with. Analyze and save a series of another study to see volume-adjusted values and differences."),
+          undefined, "ld-history-no-baseline"));
+      }
+
+      // 基準との差と、測定誤差の目安（条件が同じ記録だけ）
+      const targets = [...others, ...(current ? [current] : [])].filter((r) => baseline && r !== baseline);
+      for (const r of targets) {
+        const label = r === current ? t("今回", "current") : dateText(r);
+        const g = changeGuide(baseline!, r);
+        if (g) {
+          const laa = g.laaDiffPoints === null ? "" : t(
+            `、LAA% ${signed(g.laaDiffPoints, 1)} ポイント${g.guide.laaPercentPoints === null ? "（目安なし: しきい値が −950 HU でない）" : `（目安 ${g.guide.laaPercentPoints}）`}`,
+            `, LAA% ${signed(g.laaDiffPoints, 1)} points${g.guide.laaPercentPoints === null ? " (no guide: threshold is not −950 HU)" : ` (guide ${g.guide.laaPercentPoints})`}`);
+          holder.append(note(t(
+            `${label} − 基準: Perc15 ${signed(g.perc15RawDiffHu, 0)} HU（補正なし。目安 ${g.guide.perc15RawHu} HU）／ ${signed(g.perc15AdjustedDiffHu, 1)} HU（容量補正後。目安 ${g.guide.perc15AdjustedHu} HU）${laa}。肺容積は基準の ${fmt(g.volumeRatio, 2)} 倍。`,
+            `${label} − baseline: Perc15 ${signed(g.perc15RawDiffHu, 0)} HU (unadjusted; guide ${g.guide.perc15RawHu} HU) / ${signed(g.perc15AdjustedDiffHu, 1)} HU (volume-adjusted; guide ${g.guide.perc15AdjustedHu} HU)${laa}. Lung volume is ${fmt(g.volumeRatio, 2)} × baseline.`),
+            COLORS.text, "ld-change"));
+        } else {
+          const m = mismatches(baseline!, r);
+          holder.append(note(m.length
+            ? `${label}: ${t("基準と条件が違うため、容量補正後の値と目安を出しません（差を経時変化として読めません）", "Settings differ from the baseline, so no volume-adjusted value or guide is shown (not comparable)")} — ${m.join(", ")}`
+            : `${label}: ${t("肺容積か Perc15 が記録に無いため、計算できません。この系列を開いて解析し、記録し直してください。", "Cannot be computed: the record has no lung volume or Perc15. Open that series, analyze and save it again.")}`,
+            COLORS.warn, "ld-change-unavailable"));
         }
-        holder.append(note(t("肺容積（吸気の深さ）の違いでも値は変わります。容積の補正はしていません。", "Inspiration depth also changes the values. No volume correction is applied.")));
+      }
+      if (baseline) {
+        holder.append(note(t(
+          `容量補正後の値 ＝（Perc15 ＋ 1000）×（その時点の肺容積 ÷ 基準の肺容積）− 1000。肺の質量が変わらないと仮定した換算で、この仮定は厳密には成り立ちません。原値はそのまま並べています。` +
+          `目安は ${GUIDE_CITATION} の主張値（同じ装置・同じ条件の 2 時点で、これを超える変化を真の変化とみなせる、とする値）で、文書自身がまだ実証されていないと書いています。このプラグインの計測で成り立つことは確かめていません。` +
+          `公開データ（同じ日の撮り直し 23 組、1 メーカー・スライス厚 1.25 mm）では、2 回の Perc15 の差の標準偏差は補正なし 8.2 HU（最大 25）、容量補正後 3.9 HU（最大 9.0）でした。`,
+          `Volume-adjusted value = (Perc15 + 1000) × (lung volume ÷ baseline lung volume) − 1000. This assumes constant lung mass, which does not hold exactly. Original values are listed unchanged. ` +
+          `The guides are the claims of the ${GUIDE_CITATION} (a change beyond them between two time points on the same scanner and settings may be taken as real); the document itself says they are not yet demonstrated, and they were not verified for this plugin's measurements. ` +
+          `On public data (23 same-day repeat scans, one vendor, 1.25 mm slices) the SD of the Perc15 difference was 8.2 HU unadjusted (max 25) and 3.9 HU volume-adjusted (max 9.0).`),
+          undefined, "ld-history-method"));
       }
     };
     void refresh().catch((e) => say(String(e instanceof Error ? e.message : e), true));

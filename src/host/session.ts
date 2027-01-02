@@ -1,4 +1,5 @@
 /** 1 シリーズぶんの解析の状態と、本体の API を使う操作。画面と AI ツールが共有する。 */
+import { defaultBaseline, followupReport, volumeAdjust } from "../core/longitudinal";
 import type { PluginVolume, SaveFileResult, SegmentationResult, SrResult, Viewer2DPluginHost, ViewerSegment, ViewerTarget } from "../../graphy-plugin";
 import { buildProbeScript, buildRunScript, installCommand, missingPackages, parseNpyU8, TOTALSEG_VERSION, toVolumeOrder } from "../compute/lobes";
 import { type Conditions, EMPTY_CONDITIONS, parseConditions, warnings } from "../core/conditions";
@@ -90,6 +91,8 @@ export class SeriesState {
   norm: { report: NormReport; energiesBefore: number[]; preview: NormPreview } | null = null;
   /** 断面内の画素の大きさ [mm]。ボリュームを Worker に渡している間・読み直す前も使えるように控える。 */
   pixelMm: number | null = null;
+  /** 経時比較の基準にする記録（シリーズ UID）。null なら既定（今回と条件が同じ記録のうち検査日が最も古いもの）。 */
+  baselineUid: string | null = null;
   tracheaAir: TracheaAir | null = null;
   conditions: Conditions = { ...EMPTY_CONDITIONS };
   conditionsRead = false;
@@ -484,7 +487,24 @@ export class Session {
     }
   }
 
+  /** 結果と、基準の記録があれば容量補正の値。 */
   async report(): Promise<Report> {
+    const base = this.baseReport();
+    const { current, baseline } = await this.history();
+    const followup = current && baseline ? followupReport(current, baseline) : null;
+    return { ...base, ...(followup ? { followup } : {}) };
+  }
+
+  /** 保存した記録（検査日の順）、今回の値、基準の記録（選んだもの。無ければ既定）。 */
+  async history(): Promise<{ records: SavedRecord[]; current: SavedRecord | null; baseline: SavedRecord | null }> {
+    const records = (await this.previousRecords()).sort((a, b) => String(a.studyDate ?? "").localeCompare(String(b.studyDate ?? "")));
+    const current = this.s.density && this.s.volume ? toRecord(this.baseReport(), this.target.studyDate, this.target.seriesUid, new Date().toISOString()) : null;
+    const others = records.filter((r) => r.seriesUid !== this.target.seriesUid);
+    const chosen = others.find((r) => r.seriesUid === this.s.baselineUid && volumeAdjust(r, r) !== null) ?? null;
+    return { records, current, baseline: chosen ?? (current ? defaultBaseline(others, current) : null) };
+  }
+
+  private baseReport(): Report {
     if (!this.s.density || !this.s.volume) throw new Refusal("not-measured");
     return {
       density: this.s.density,
@@ -740,14 +760,14 @@ export class Session {
 
   async saveRecord(): Promise<void> {
     const doc = await this.host.loadStore(this.target.patientKey);
-    const record = toRecord(await this.report(), this.target.studyDate, this.target.seriesUid, new Date().toISOString());
+    const record = toRecord(this.baseReport(), this.target.studyDate, this.target.seriesUid, new Date().toISOString());
     const records = upsertRecord(parseRecords(doc.json), record);
     const r = await this.host.saveStore(JSON.stringify({ records }), { patientKey: this.target.patientKey, version: doc.version });
     if (!r.ok) throw new Refusal(r.conflict ? "store-conflict" : "store-failed", r.message);
   }
 
   async currentRecord(): Promise<SavedRecord> {
-    return toRecord(await this.report(), this.target.studyDate, this.target.seriesUid, new Date().toISOString());
+    return toRecord(this.baseReport(), this.target.studyDate, this.target.seriesUid, new Date().toISOString());
   }
 }
 
