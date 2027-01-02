@@ -88,10 +88,10 @@ export function followupReport(current: SavedRecord, baseline: SavedRecord): Fol
   };
 }
 
-/** 検査日（YYYYMMDD）の差 [日]。どちらかが読めなければ null。 */
+/** 検査日の差 [日]。日付は YYYYMMDD か YYYY-MM-DD（本体は後者で渡す）。どちらかが読めなければ null。 */
 export function daysBetween(from: string | null, to: string | null): number | null {
   const parse = (d: string | null) => {
-    const m = /^(\d{4})(\d{2})(\d{2})$/.exec(d ?? "");
+    const m = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(d ?? "");
     return m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
   };
   const a = parse(from);

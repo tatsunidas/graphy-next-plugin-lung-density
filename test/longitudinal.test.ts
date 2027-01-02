@@ -3,7 +3,7 @@ import { EMPTY_CONDITIONS } from "../src/core/conditions";
 import type { Grid } from "../src/core/grid";
 import { computeDensity } from "../src/core/indices";
 import { L } from "../src/core/labels";
-import { changeGuide, comparable, defaultBaseline, GUIDE, volumeAdjust } from "../src/core/longitudinal";
+import { changeGuide, comparable, daysBetween, defaultBaseline, followupReport, GUIDE, volumeAdjust } from "../src/core/longitudinal";
 import type { SavedRecord } from "../src/core/report";
 
 /**
@@ -114,5 +114,17 @@ describe("差と目安", () => {
     expect(defaultBaseline([base, older, oldest, undated, inflated], inflated)?.seriesUid).toBe("5");
     expect(defaultBaseline([oldest, inflated], inflated)).toBeNull();
     expect(defaultBaseline([], inflated)).toBeNull();
+  });
+});
+
+describe("基準からの日数", () => {
+  it("DICOM の形（YYYYMMDD）と本体が渡す形（YYYY-MM-DD）の両方を読む。読めなければ null", () => {
+    expect(daysBetween("20250601", "20261101")).toBe(518);
+    expect(daysBetween("2025-06-01", "2026-11-01")).toBe(518);
+    expect(daysBetween("2025-06-01", "20261101")).toBe(518);
+    expect(daysBetween("20261101", "20250601")).toBe(-518);
+    expect(daysBetween(null, "20261101")).toBeNull();
+    expect(daysBetween("2025/06/01", "20261101")).toBeNull();
+    expect(followupReport({ ...inflated, studyDate: "2026-01-01" }, { ...base, studyDate: "2025-01-01" })!.daysFromBaseline).toBe(365);
   });
 });
